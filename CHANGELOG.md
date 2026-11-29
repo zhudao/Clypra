@@ -6,6 +6,94 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [1.7.4] - 2026-11-28
+
+### Fixed
+
+- **Blank video on export for image/text/raster timelines** — Dedicated export
+  `NativePreviewSession` instances now share the `GpuContext`'s
+  `RgbaLayerTextureCache` and `mask_registration_history` via
+  `Arc<parking_lot::Mutex<...>>`. Previously, `NativeRasterBridge` uploaded
+  image, text, sticker, background, and smart-overlay textures to the
+  interactive preview session while export rendered on a separate session with
+  an empty texture cache, substituting transparent placeholders for every
+  raster layer.
+- **Upside-down / rotated images in native preview** — `decode_image_rgba_bytes`
+  and `get_image_metadata` now read EXIF orientation via `ImageDecoder` and
+  apply `DynamicImage::apply_orientation` (swapping width/height for 90°/270°
+  orientations), matching browser thumbnail orientation.
+- **Context menu overflowing past viewport bottom** — `ContextMenu` now portals
+  to `document.body`, measures unscaled `scrollHeight`/`offsetHeight` (immune to
+  `zoom-in-95` entry transform), and always caps `maxHeight` to the remaining
+  viewport height with `overflow-y-auto` and `overscroll-contain`.
+
+## [1.7.3] - 2026-11-28
+
+### Changed
+
+- **Reduced snapping strength & centralized SSOT constants** — Created
+  `src/lib/snap/snapConstants.ts` as the Single Source of Truth for all snap
+  thresholds across the preview canvas, timeline, playhead, sliders, and
+  panels, and tightened snap radii so dragging feels lighter and more precise:
+  - Canvas & timeline pixel snap threshold: `8px` → `5px` (`SNAP_THRESHOLD_PX`)
+  - Canvas scale numerator: `14` → `8` (`SNAP_SCALE_NUMERATOR`)
+  - Timeline, trim, and worker time threshold: `0.1s` → `0.06s` (`SNAP_THRESHOLD_SECONDS`), compute worker fallback `0.15s` → `0.08s`
+  - Playhead magnetic snap-in / escape hysteresis: `10px / 22px` → `6px / 14px`
+  - Rotation snap tolerances: cardinal `9°` → `5°`, diagonal `6°` → `4°`, controller `10°` → `6°`
+  - Slider auto-center snap band: `6%` → `3%` (`SNAP_SLIDER_CENTER_RATIO`)
+
+## [1.7.2] - 2026-11-28
+
+### Fixed
+
+- **Text resize live-drag scaling** — During a corner-resize drag on a text
+  clip, the native raster now scales proportionally to the dragged dimensions
+  (`scaleX = layer.width / baseWidth`) instead of remaining at 1:1 and letting
+  the GPU stretch the texture. All three code paths in `nativeRasterBridge`
+  (snapshot fast-path, blocking fresh-raster path, and `prepareTextAsset`) are
+  corrected; `baseWidth`/`baseHeight` are frozen on the first raster and reused
+  on cache hits so the scale ratio is always accurate during the drag.
+- **Text resize mouseup box misalignment** — After releasing a corner-resize
+  drag on a text clip, the selection box no longer shows empty space below or
+  beside the text. `assembleTextCommitTransform` now passes
+  `maxWidth: finalGeometry.width` to `calculateTextClipAuthoredSize`, so the
+  committed `width` equals the user's dragged width and `height` is the
+  natural-fit wrap height at that width. Previously the function ignored the
+  drag geometry and committed the unconstrained single-line natural-fit size,
+  which could be many times wider/taller than the user intended.
+- **Suffixed project file deletion and rename** — Projects whose filenames
+  include a suffix (e.g. `project-id-25fps.json`) are now correctly resolved
+  during Delete and Rename operations. The Rust `delete_project` command now
+  scans the directory for all JSON files, reads their internal `id` field, and
+  deletes every file that matches — instead of only looking for
+  `<id>.json` and silently failing.
+
+## [1.7.1] - 2026-11-28
+
+### Fixed
+
+- **Direct-preview clip selection** — Clicking any visible clip (text, image,
+  sticker, text-template, video) in the preview now selects it and begins a
+  move drag without requiring a prior click on the timeline track. Previously
+  only already-selected video/image clips were interactive from the preview.
+- **Preview drag for text clips** — Text clips can now be dragged and
+  corner-resized directly from the preview; the commit path propagates
+  `fontSize`, `baseWidth`/`baseHeight`, and `assembleTextCommitTransform`
+  correctly on pointer-up.
+- **Foreground clip selection priority** — Clicking in the preview on a point
+  where multiple clips overlap now selects the topmost foreground clip
+  (compositor z-order), not the previously selected background clip.
+- **Duplicate handle rings** — Transparent DOM hit-target buttons on the
+  `NativeInteractionOverlay` no longer render hollow white circles on top of
+  the native GPU handle balls; border is now transparent.
+- **Handle balls clipped at canvas edges** — Native GPU selection-box borders
+  and corner handle balls that touched the canvas boundary are now fully
+  visible; the rasterization step clamps both the border stroke and handle
+  centres inside the layer bounds by the handle radius.
+- **Pan / space-drag passthrough** — The preview overlay correctly yields
+  pointer events to viewport panning when Space is held or middle-mouse is
+  used.
+
 ### Telemetry disclosure and consent
 
 - Telemetry uploads now begin after a first-run disclosure, with equal
