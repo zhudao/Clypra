@@ -27,6 +27,16 @@ export interface TextEffectSummary {
 
 const BASE = getApiBaseUrl();
 
+function templateCacheKey(category: string, id: string, revisionId?: string): string {
+  const apiNamespace = getApiBaseUrl().replace(/\/+$/, "");
+  return `${apiNamespace}:${category}:${id}:${revisionId || "latest"}`;
+}
+
+function effectCacheKey(category: string, id: string, revisionId?: string): string {
+  const apiNamespace = getApiBaseUrl().replace(/\/+$/, "");
+  return `${apiNamespace}:effect:${category}:${id}:${revisionId || "latest"}`;
+}
+
 export {
   TEXT_EFFECT_CATEGORY_IDS,
   type TextEffectCategoryId,
@@ -110,7 +120,7 @@ export const TextEffectsApi = {
       // unpinned latest entry when the manifest advertises a new revision;
       // revision-specific entries remain valid and immutable.
       for (const item of data as TextEffectSummary[]) {
-        const cacheKey = `${category}:${item.id}:latest`;
+        const cacheKey = effectCacheKey(category, item.id);
         const cached = this._effectsCache.get(cacheKey) as any;
         const cachedRevisionId = cached?.revisionId ?? cached?.revision?.revisionId;
         const manifestRevisionId = item.revisionId ?? item.revision?.revisionId;
@@ -133,16 +143,16 @@ export const TextEffectsApi = {
   async getFullEffect(
     category: string,
     id: string,
-    options: { forceRefresh?: boolean; revisionId?: string } = {},
+    options: { forceRefresh?: boolean; revisionId?: string; endpointOverride?: string } = {},
   ): Promise<TextEffectDefinition> {
-    const cacheKey = `${category}:${id}:${options.revisionId || "latest"}`;
+    const cacheKey = effectCacheKey(category, id, options.revisionId);
     let data: TextEffectDefinition;
 
     if (!options.forceRefresh && this._effectsCache.has(cacheKey)) {
       data = this._effectsCache.get(cacheKey)!;
     } else {
       const endpoint = options.revisionId
-        ? `${BASE}/text-effects/${category}/${id}/revisions/${options.revisionId}`
+        ? `${options.endpointOverride ?? `${BASE}/text-effects/${category}`}/${id}/revisions/${options.revisionId}`
         : `${BASE}/text-effects/${category}/${id}`;
       const res = await fetch(endpoint, {
         cache: options.forceRefresh ? "no-store" : "default",
@@ -228,7 +238,7 @@ export const TextEffectsApi = {
       await textTemplatePersistentCache.set("__catalog__", category, data);
     }
     for (const item of data as any[]) {
-      const cacheKey = `${category}:${item.id}:latest`;
+      const cacheKey = templateCacheKey(category, item.id);
       const cached = this._templateCache.get(cacheKey);
       const cachedRevisionId = cached?.revisionId ?? cached?.revision?.revisionId;
       const manifestRevisionId = item.revisionId ?? item.revision?.revisionId;
@@ -241,9 +251,32 @@ export const TextEffectsApi = {
 
   /**
    * Fetch and cache cloud caption templates published via Clypra Studio.
-   * Leverages both Text Effects Studio (/text-effects/caption) and
+   * Leverages the dedicated Captions tab endpoint (/captions) and
    * Template Studio (/text-templates/caption).
    */
+  async getCaptionCatalog(options: { forceRefresh?: boolean } = {}): Promise<TextEffectSummary[]> {
+    const res = await fetch(`${BASE}/captions`, {
+      cache: options.forceRefresh ? "no-store" : "default",
+      headers: getApiHeaders(),
+    });
+    if (!res.ok) {
+      const errorText = await res.text().catch(() => res.statusText);
+      throw new Error(`HTTP ${res.status}: ${errorText || res.statusText}`);
+    }
+    return res.json();
+  },
+
+  /** Hydrate a caption revision through the dedicated Captions API namespace. */
+  async getCaptionEffect(
+    id: string,
+    options: { forceRefresh?: boolean; revisionId?: string } = {},
+  ): Promise<TextEffectDefinition> {
+    return this.getFullEffect("caption", id, {
+      ...options,
+      ...(options.revisionId ? { endpointOverride: `${BASE}/captions` } : {}),
+    });
+  },
+
   async getCaptionTemplates(options: { forceRefresh?: boolean } = {}): Promise<{
     entries: CaptionCatalogEntry[];
     source: "network" | "cache";
@@ -269,12 +302,12 @@ export const TextEffectsApi = {
       // 1. Fetch text effects published under "caption"
       (async () => {
         try {
-          const summaries = await this.getEffectsByCategory("caption", options);
+          const summaries = await this.getCaptionCatalog(options);
           if (!summaries || summaries.length === 0) return [];
           const hydrated = await Promise.all(
             summaries.map(async (summary) => {
               try {
-                const full = await this.getFullEffect("caption", summary.id, {
+                const full = await this.getCaptionEffect(summary.id, {
                   forceRefresh: options.forceRefresh,
                   revisionId: summary.revisionId ?? summary.revision?.revisionId,
                 });
@@ -339,7 +372,7 @@ export const TextEffectsApi = {
 
   // 5. LAZY-LOAD heavy canvas templates on-timeline placement with RAM caching
   async getTemplateData(category: string, id: string, options: { forceRefresh?: boolean; revisionId?: string } = {}): Promise<any> {
-    const cacheKey = `${category}:${id}:${options.revisionId || "latest"}`;
+    const cacheKey = templateCacheKey(category, id, options.revisionId);
     if (!options.forceRefresh) {
       const persistent = await textTemplatePersistentCache.get(category, id, options.revisionId);
       if (persistent && !Array.isArray(persistent)) {
@@ -374,7 +407,7 @@ export const TextEffectsApi = {
 
   /** Load the canonical artifact by exact revision for immutable timeline instances. */
   async getTemplateArtifact(category: string, id: string, revisionId?: string): Promise<TextTemplateArtifact> {
-    const cacheKey = `${category}:${id}:${revisionId || "latest"}`;
+    const cacheKey = templateCacheKey(category, id, revisionId);
     const persistent = await textTemplatePersistentCache.get(category, id, revisionId);
     if (persistent && !Array.isArray(persistent) && (persistent as any).kind === "text-template") {
       this._templateCache.set(cacheKey, persistent);
