@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from "react";
+import React, { useState, useMemo, useEffect, useRef } from "react";
 import { Type, ChevronDown, ChevronUp } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
@@ -22,7 +22,42 @@ interface TemplateLayerItem {
   defaultText: string;
   defaultColor: string;
   defaultFontFamily: string;
+  defaultFitPolicy: "wrap" | "shrink" | "expand-panel" | "clip";
 }
+
+const TemplateLayerTextInput = React.memo<{
+  value: string;
+  onChange: (value: string) => void;
+}>(({ value, onChange }) => {
+  const [draft, setDraft] = useState(value);
+  const focusedRef = useRef(false);
+
+  useEffect(() => {
+    if (!focusedRef.current || value === draft) {
+      setDraft(value);
+    }
+  }, [value, draft]);
+
+  return (
+    <textarea
+      value={draft}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        if (draft !== value) onChange(draft);
+      }}
+      onChange={(e) => {
+        const nextValue = e.target.value;
+        setDraft(nextValue);
+        onChange(nextValue);
+      }}
+      rows={2}
+      className="w-full bg-surface-input border border-border-default rounded-md py-1.5 px-2 text-xs text-text-primary outline-none focus:border-accent-primary resize-none selectable"
+    />
+  );
+});
 
 export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
   template,
@@ -37,7 +72,7 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
     const artifact = resolveTextTemplateArtifact(template);
     if (artifact?.document?.nodes) {
       const textNodes = artifact.document.nodes.filter(
-        (n: any) => n.type === "text",
+        (n: any) => n.type === "text" && n.editable !== false,
       );
       if (textNodes.length > 0) {
         return textNodes.map((n: any) => ({
@@ -48,6 +83,7 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
           defaultText: n.text || "",
           defaultColor: n.style?.textColor || "#ffffff",
           defaultFontFamily: n.style?.fontFamily || "Inter Variable",
+          defaultFitPolicy: n.fitPolicy || n.style?.overflow || "shrink",
         }));
       }
     }
@@ -65,6 +101,7 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
         defaultText: l.content || "",
         defaultColor: l.color || l.fill || "#ffffff",
         defaultFontFamily: l.fontFamily || "Inter Variable",
+        defaultFitPolicy: l.fitPolicy || l.overflow || "shrink",
       }));
     }
 
@@ -143,6 +180,20 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
     onChange(nextCustomization);
   };
 
+  const handleLayerFitPolicyChange = (
+    layerId: string,
+    fitPolicy: "wrap" | "shrink" | "expand-panel" | "clip",
+  ) => {
+    const nextCustomization = {
+      ...customization,
+      layerFitPolicies: {
+        ...(customization.layerFitPolicies || {}),
+        [layerId]: fitPolicy,
+      },
+    };
+    onChange(nextCustomization);
+  };
+
   const toggleExpand = (layerId: string) => {
     setExpandedLayerId(expandedLayerId === layerId ? null : layerId);
   };
@@ -200,7 +251,11 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
                   ? customization.secondaryColor
                   : null) ?? layer.defaultColor);
 
-        return (
+                const currentFitPolicy =
+                  customization.layerFitPolicies?.[layer.id] ??
+                  layer.defaultFitPolicy;
+
+                return (
           <div
             key={layer.id}
             className="border border-border-default/70 rounded-lg overflow-hidden bg-surface-elevated/40"
@@ -233,17 +288,11 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
                   <label className="text-[11px] text-text-secondary block font-medium">
                     {t("properties.template.textContent")}
                   </label>
-                  <textarea
+                  <TemplateLayerTextInput
                     value={currentText}
-                    onChange={(e) =>
-                      handleLayerTextChange(
-                        layer.id,
-                        e.target.value,
-                        layer.role,
-                      )
+                    onChange={(nextVal) =>
+                      handleLayerTextChange(layer.id, nextVal, layer.role)
                     }
-                    rows={2}
-                    className="w-full bg-surface-input border border-border-default rounded-md py-1.5 px-2 text-xs text-text-primary outline-none focus:border-accent-primary resize-none selectable"
                   />
                 </div>
 
@@ -268,6 +317,29 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
                         {font.label}
                       </option>
                     ))}
+                  </select>
+                </div>
+
+                {/* Fit Policy */}
+                <div className="space-y-1">
+                  <label className="text-[11px] text-text-secondary block font-medium">
+                    {t("properties.template.fitPolicy")}
+                  </label>
+                  <select
+                    aria-label={t("properties.template.fitPolicy")}
+                    value={currentFitPolicy}
+                    onChange={(e) =>
+                      handleLayerFitPolicyChange(
+                        layer.id,
+                        e.target.value as "wrap" | "shrink" | "expand-panel" | "clip",
+                      )
+                    }
+                    className="w-full bg-surface-input border border-border-default rounded-md py-1.5 px-2 text-xs text-text-primary outline-none focus:border-accent-primary"
+                  >
+                    <option value="shrink">{t("properties.template.fitPolicy.shrink")}</option>
+                    <option value="wrap">{t("properties.template.fitPolicy.wrap")}</option>
+                    <option value="expand-panel">{t("properties.template.fitPolicy.expandPanel")}</option>
+                    <option value="clip">{t("properties.template.fitPolicy.clip")}</option>
                   </select>
                 </div>
               </div>
