@@ -22,6 +22,7 @@ import { promisify } from "node:util";
 
 import { evaluateSession } from "./evaluate-acceptance.mjs";
 import { lintRecords } from "./clypra-perf.mjs";
+import { normalizeDevLogRecords } from "./devlog-parser.mjs";
 import { verifyManifest, generateMediaFixtures, generateProjectFixtures, generateManifest } from "./make-fixtures.mjs";
 
 const execFile = promisify(execFileCallback);
@@ -78,6 +79,15 @@ export function resolveScenarioSpec(scenarioName, mediaDir = "tests/fixtures/per
       projectFile: "project-steady-30fps.json",
       mediaFile: "clip_1080p30_gop1s.mp4",
       description: "30 fps steady-state video playback (30:25 repeat cadence check)",
+    },
+    "immediate-playback-filmstrip": {
+      name: "immediate-playback-filmstrip",
+      tier: "tier1",
+      preset: "playback-steady-30s",
+      projectFile: "project-steady-30fps.json",
+      mediaFile: "clip_1080p30_gop1s.mp4",
+      settleMs: 0,
+      description: "Immediate playback on session open (0ms settle) to verify filmstrip tiles are not blocked",
     },
     "playback-video-gop10s": {
       name: "playback-video-gop10s",
@@ -318,7 +328,7 @@ export async function materializeProject(projectPath, targetDir, mediaDir) {
  */
 export async function runSingleScenarioIteration(spec, binaryPath, isolatedDataDir, options = {}) {
   const mediaDir = options.mediaDir || "tests/fixtures/perf";
-  const perfLogsDir = path.join(isolatedDataDir, "perf_logs");
+  const perfLogsDir = path.join(isolatedDataDir, "dev_logs");
   await mkdir(perfLogsDir, { recursive: true });
 
   const materializedProject = await materializeProject(spec.projectPath, isolatedDataDir, mediaDir);
@@ -334,13 +344,14 @@ export async function runSingleScenarioIteration(spec, binaryPath, isolatedDataD
     "--close-after-run",
     "--wait-for-footer", perfLogsDir,
     "--startup-timeout-ms", "120000",
-    "--settle-ms", "4000",
+    "--settle-ms", String(spec.settleMs ?? 4000),
     "--footer-timeout-ms", "45000",
   ];
 
   const env = {
     ...process.env,
     CLYPRA_DATA_DIR: isolatedDataDir,
+    CLYPRA_DEVLOG_DIR: perfLogsDir,
     CLYPRA_BENCH_PROJECT: materializedProject,
     RUST_LOG: "info",
   };
@@ -361,23 +372,28 @@ export async function runSingleScenarioIteration(spec, binaryPath, isolatedDataD
 
   const exitCode = await new Promise((resolve) => child.on("close", resolve));
 
-  // Find newly generated session NDJSON file
-  const files = await readdir(perfLogsDir).catch(() => []);
-  const sessionFile = files.filter((f) => f.endsWith(".ndjson")).sort().at(-1);
+  // Find newly generated dev_logs session-*/events.jsonl (or legacy *.ndjson)
+  const entries = await readdir(perfLogsDir, { withFileTypes: true }).catch(() => []);
+  const sessionDirs = entries
+    .filter((e) => e.isDirectory() && e.name.startsWith("session-"))
+    .map((e) => path.join(perfLogsDir, e.name, "events.jsonl"))
+    .sort();
+  const ndjsonFiles = entries
+    .filter((e) => e.isFile() && e.name.endsWith(".ndjson"))
+    .map((e) => path.join(perfLogsDir, e.name))
+    .sort();
+  const sessionPath = sessionDirs.at(-1) || ndjsonFiles.at(-1);
 
-  if (!sessionFile) {
+  if (!sessionPath || !(await fileExists(sessionPath))) {
     return {
       pass: false,
       exitCode,
-      error: `No session ndjson file generated in ${perfLogsDir}. Stderr: ${stderr.slice(-1000)}. Stdout: ${stdout.slice(-2000)}`,
+      error: `No dev_logs events.jsonl generated in ${perfLogsDir}. Stderr: ${stderr.slice(-1000)}. Stdout: ${stdout.slice(-2000)}`,
     };
   }
-
-  const sessionPath = path.join(perfLogsDir, sessionFile);
   const rawContent = await readFile(sessionPath, "utf8");
-  const records = rawContent.split(/\r?\n/).filter(Boolean).map((l) => {
-    try { return JSON.parse(l); } catch { return null; }
-  }).filter(Boolean);
+  const sessionId = path.basename(path.dirname(sessionPath)) || "devlog-session";
+  const records = normalizeDevLogRecords(rawContent, sessionId);
 
   const lintResult = lintRecords(records);
   const requireLookahead = !["project-text", "project-text-effect", "project-text-template", "project-image", "project-audio"].includes(spec.name ?? spec.scenario);
@@ -436,12 +452,15 @@ export async function runPerfCycle(options = {}) {
 
   // 2. Binary check or build
   if (!(await fileExists(binaryPath))) {
-    console.log(`Building standalone release binary with perf-driver feature...`);
+    const devlogBuildEnv = { ...process.env, CLYPRA_DEVLOG_BUILD: "1" };
+    console.log(`Building frontend dist/ with CLYPRA_DEVLOG_BUILD=1...`);
+    await execFile("npm", ["run", "build"], { env: devlogBuildEnv });
+    console.log(`Building standalone release binary with perf-driver,custom-protocol,devlog features...`);
     await execFile("npx", [
       "tauri", "build",
       "--no-bundle",
-      "--features", "perf-driver",
-    ]);
+      "--features", "perf-driver,custom-protocol,devlog",
+    ], { env: devlogBuildEnv });
   }
 
   // 3. Plan scenarios
@@ -540,7 +559,11 @@ export async function runPerfCycle(options = {}) {
           }
         }
       } finally {
-        await rm(isolatedDataDir, { recursive: true, force: true });
+        if (!process.env.CLYPRA_KEEP_PERF_TEMP) {
+          await rm(isolatedDataDir, { recursive: true, force: true });
+        } else {
+          console.log(`Preserved isolated temp dir: ${isolatedDataDir}`);
+        }
       }
 
       if (r < repeats && cooldownMs > 0) {
