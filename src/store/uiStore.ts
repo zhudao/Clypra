@@ -37,6 +37,7 @@ import { create } from "zustand";
 import type { MediaAsset } from "@/types";
 import { useTimelineStore } from "@/store/timelineStore";
 import { hideNativeSurfaceWhenIdle } from "@/core/runtime/nativeSurfaceLifecycle";
+import { getPlaybackClock } from "@/core/playback/PlaybackClock";
 
 interface UIStore {
   selectedClipIds: string[]; // Multi-select support
@@ -50,8 +51,12 @@ interface UIStore {
   showNewProjectModal: boolean;
   showSettingsModal: boolean;
   showTransferModal: boolean;
+  showAccountModal: boolean;
   pasteAttributesDialogOpen: boolean;
   activeOverlayIds: string[];
+  drawingMode: boolean;
+  compareWipeEnabled: boolean;
+  compareWipePosition: number;
   overlayDismissNonce: number;
   settingsInitialTab:
     | "appearance"
@@ -104,6 +109,11 @@ interface UIStore {
   toggleNewProjectModal: () => void;
   toggleSettingsModal: () => void;
   toggleTransferModal: () => void;
+  toggleAccountModal: () => void;
+  setDrawingMode: (enabled: boolean) => void;
+  toggleDrawingMode: () => void;
+  toggleCompareWipe: () => void;
+  setCompareWipePosition: (position: number) => void;
   setTransferModal: (open: boolean) => void;
   setPasteAttributesDialogOpen: (open: boolean) => void;
   registerOverlay: (id: string) => void;
@@ -146,8 +156,12 @@ export const useUIStore = create<UIStore>((set, get) => ({
   showNewProjectModal: false,
   showSettingsModal: false,
   showTransferModal: false,
+  showAccountModal: false,
   pasteAttributesDialogOpen: false,
   activeOverlayIds: [],
+  drawingMode: false,
+  compareWipeEnabled: false,
+  compareWipePosition: 0.5,
   overlayDismissNonce: 0,
   settingsInitialTab: null,
   expandedKeyframeClipIds: [],
@@ -231,9 +245,17 @@ export const useUIStore = create<UIStore>((set, get) => ({
   },
 
   toggleExportModal: () => {
-    set((state) => ({
-      showExportModal: !state.showExportModal,
-    }));
+    set((state) => {
+      const next = !state.showExportModal;
+      if (next) {
+        const clock = getPlaybackClock();
+        if (clock.state === "playing") {
+          clock.pause();
+        }
+        void hideNativeSurfaceWhenIdle().catch(() => undefined);
+      }
+      return { showExportModal: next };
+    });
   },
 
   toggleNewProjectModal: () => {
@@ -263,10 +285,38 @@ export const useUIStore = create<UIStore>((set, get) => ({
     });
   },
 
+  toggleAccountModal: () => {
+    set((state) => {
+      const next = !state.showAccountModal;
+      if (next) void hideNativeSurfaceWhenIdle().catch(() => undefined);
+      return { showAccountModal: next };
+    });
+  },
+
+  toggleCompareWipe: () => {
+    set((state) => ({ compareWipeEnabled: !state.compareWipeEnabled }));
+  },
+
+  setCompareWipePosition: (position: number) => {
+    const clamped = Math.min(0.95, Math.max(0.05, Number.isFinite(position) ? position : 0.5));
+    set({ compareWipePosition: clamped });
+  },
+
   setTransferModal: (open: boolean) => {
     if (open) void hideNativeSurfaceWhenIdle().catch(() => undefined);
     set({
       showTransferModal: open,
+    });
+  },
+  setDrawingMode: (enabled: boolean) => {
+    if (enabled) void hideNativeSurfaceWhenIdle().catch(() => undefined);
+    set({ drawingMode: enabled });
+  },
+  toggleDrawingMode: () => {
+    set((state) => {
+      const next = !state.drawingMode;
+      if (next) void hideNativeSurfaceWhenIdle().catch(() => undefined);
+      return { drawingMode: next };
     });
   },
 
@@ -297,8 +347,11 @@ export const useUIStore = create<UIStore>((set, get) => ({
       showNewProjectModal: false,
       showSettingsModal: false,
       showTransferModal: false,
+      showAccountModal: false,
       activeCurveEditor: null,
       activeOverlayIds: [],
+      drawingMode: false,
+      compareWipeEnabled: false,
       overlayDismissNonce: state.overlayDismissNonce + 1,
     }));
   },

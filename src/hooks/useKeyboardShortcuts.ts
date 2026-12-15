@@ -4,10 +4,15 @@ import { getActiveSessionOrNull } from "@/core/runtime/ProjectSession";
 import { getPlaybackClock } from "@/hooks/usePlaybackClock";
 import { useTimelineStore } from "@/store/timelineStore";
 import { useUIStore } from "@/store/uiStore";
+import { isFeatureEnabled } from "@/core/config/featureFlags";
 import { useProjectStore } from "@/store/projectStore";
 import { useHistoryStore } from "@/store/historyStore";
 import { useShortcutStore } from "@/store/shortcutStore";
-import { EditingActions } from "@/core/interactions";
+import {
+  EditingActions,
+  isDialogBlockingEditorShortcuts,
+  isNativeDialogOrUnfocused,
+} from "@/core/interactions";
 import { generateId } from "@/lib/utils/id";
 import { useAnchoredTimelineZoom } from "./timeline/useAnchoredTimelineZoom";
 import { toast } from "@/lib/toast";
@@ -81,6 +86,7 @@ export const useKeyboardShortcuts = () => {
       const isTyping = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable;
 
       if (isTyping) return;
+      if (isDialogBlockingEditorShortcuts()) return;
 
       const isMeta = e.ctrlKey || e.metaKey;
 
@@ -137,6 +143,25 @@ export const useKeyboardShortcuts = () => {
           });
         } else {
           const currentSpeed = clock.speed;
+          if (currentSpeed < 0) {
+            if (currentSpeed <= -3.5) {
+              setSpeed(-2.0);
+            } else if (currentSpeed <= -1.5) {
+              setSpeed(-1.0);
+            } else {
+              pause();
+              setSpeed(1.0);
+            }
+            EditorFeatureTelemetry.recordShuttle({
+              action: "shuttle-speed",
+              fromSpeed: currentSpeed,
+              toSpeed: clock.speed,
+              direction: clock.state === "playing" ? "reverse" : "pause",
+              frameRate,
+              playheadTime: clock.time,
+            });
+            return;
+          }
           let targetSpeed = 1.0;
           if (currentSpeed < 1.0) {
             targetSpeed = 1.0;
@@ -169,11 +194,26 @@ export const useKeyboardShortcuts = () => {
 
         const clock = getPlaybackClock();
         const isPlaying = clock.state === "playing";
+        const reverseAllowed = isFeatureEnabled("reversePlayback");
+
         if (isPlaying) {
           const currentSpeed = clock.speed;
           let targetSpeed = 1.0;
-          let direction: "forward" | "pause" = "forward";
-          if (currentSpeed > 2.0) {
+          let direction: "forward" | "reverse" | "pause" =
+            currentSpeed < 0 ? "reverse" : "forward";
+
+          if (reverseAllowed && currentSpeed < 0) {
+            if (currentSpeed > -2.0) {
+              targetSpeed = -2.0;
+              setSpeed(-2.0);
+            } else if (currentSpeed > -4.0) {
+              targetSpeed = -4.0;
+              setSpeed(-4.0);
+            } else {
+              targetSpeed = currentSpeed;
+            }
+            direction = "reverse";
+          } else if (currentSpeed > 2.0) {
             targetSpeed = 2.0;
             setSpeed(2.0);
           } else if (currentSpeed > 1.0) {
@@ -190,6 +230,17 @@ export const useKeyboardShortcuts = () => {
             fromSpeed: currentSpeed,
             toSpeed: targetSpeed,
             direction,
+            frameRate,
+            playheadTime: clock.time,
+          });
+        } else if (reverseAllowed) {
+          setSpeed(-1.0);
+          play();
+          EditorFeatureTelemetry.recordShuttle({
+            action: "shuttle-speed",
+            fromSpeed: 0,
+            toSpeed: -1.0,
+            direction: "reverse",
             frameRate,
             playheadTime: clock.time,
           });
@@ -854,6 +905,8 @@ export const useKeyboardShortcuts = () => {
         const { listen } = await import("@tauri-apps/api/event");
         if (disposed) return;
         const uUndo = await listen("menu-undo", () => {
+          if (isNativeDialogOrUnfocused()) return;
+
           const target = document.activeElement as HTMLElement | null;
           const isTyping =
             target &&
@@ -866,6 +919,8 @@ export const useKeyboardShortcuts = () => {
             return;
           }
 
+          if (isDialogBlockingEditorShortcuts()) return;
+
           useHistoryStore.getState().undo();
         });
 
@@ -876,6 +931,8 @@ export const useKeyboardShortcuts = () => {
         unlistenUndo = uUndo;
 
         const uRedo = await listen("menu-redo", () => {
+          if (isNativeDialogOrUnfocused()) return;
+
           const target = document.activeElement as HTMLElement | null;
           const isTyping =
             target &&
@@ -887,6 +944,8 @@ export const useKeyboardShortcuts = () => {
             document.execCommand("redo");
             return;
           }
+
+          if (isDialogBlockingEditorShortcuts()) return;
 
           useHistoryStore.getState().redo();
         });

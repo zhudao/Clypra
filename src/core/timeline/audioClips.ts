@@ -21,12 +21,35 @@ import { toNativePath } from "@/lib/platform/pathConversion";
 import { expandCompoundClips } from "./compoundClips";
 import {
   buildAudioAutomationSlice,
+  buildAutomaticDuckingKeyframes,
+  evaluateAudioKeyframes,
   evaluateEffectiveAudioState,
   isTrackAudible,
 } from "@/core/audio/effectiveAudioState";
 import { getClipAudioProperties } from "@/types/audio";
 import { clipHasAudio } from "@/core/media/mediaAudioDetection";
 import { resolveClipSourceTime } from "./sourceTime";
+
+function mergeDuckingIntoVolumeKeyframes(
+  keyframes: AudioKeyframe[],
+  duckingKeyframes: AudioKeyframe[],
+  duration: number,
+): AudioKeyframe[] {
+  if (duckingKeyframes.length === 0) return keyframes;
+  const times = new Set<number>([0, Math.max(0, duration)]);
+  keyframes.forEach((point) => times.add(point.time));
+  duckingKeyframes.forEach((point) => times.add(point.time));
+  return [...times]
+    .sort((a, b) => a - b)
+    .map((time, index) => ({
+      id: `ducked-${index}`,
+      time,
+      gain:
+        evaluateAudioKeyframes(keyframes, time, 1, true) *
+        evaluateAudioKeyframes(duckingKeyframes, time, 1, true),
+      easing: "linear" as const,
+    }));
+}
 
 export interface ExportAudioClipConfig {
   /** Stable timeline clip identity used by native mixer replacement. */
@@ -67,6 +90,7 @@ export interface ExportAudioClipConfig {
   downmix: AudioDownmixMode;
   channelMap?: number[];
   preservePitch: boolean;
+  truePeakDbtp?: number;
 }
 
 /**
@@ -186,6 +210,16 @@ export function getActiveAudioClips(
           overlapStart - clipStart,
           relativeDuration,
         );
+        const duckingKeyframes = buildAutomaticDuckingKeyframes(
+          clip,
+          clips,
+          tracks,
+        );
+        const mergedVolumeKeyframes = mergeDuckingIntoVolumeKeyframes(
+          volumeKeyframes,
+          duckingKeyframes,
+          relativeDuration,
+        );
 
         const effectiveClipSpeed = (() => {
           const pm = clip.playbackMapping;
@@ -203,13 +237,13 @@ export function getActiveAudioClips(
             case "freeze":
               // Freeze: zero speed — audio is effectively silent (duration fills silence).
               return 0.0;
-            case "speed_ramp":
-              // TODO(CLY-BUG-010): Variable-speed clips use only the first keyframe speed as a
-              // constant approximation for the entire exported audio segment. This causes
-              // A/V drift in clips where speed changes significantly across the ramp. A proper
-              // fix requires building a segmented atempo filter chain driven by all keyframes.
-              // Tracked: https://github.com/AIEraDev/Clypra/issues/XXX
-              return pm.keyframes.length > 0 ? pm.keyframes[0].speed : 1.0;
+            case "speed_ramp": {
+              const sourceSpan = Math.max(0.001, clip.trimOut - clip.trimIn);
+              return Math.max(
+                0.1,
+                Math.min(100, sourceSpan / Math.max(0.001, clip.duration)),
+              );
+            }
             default:
               return 1.0;
           }
@@ -223,6 +257,7 @@ export function getActiveAudioClips(
           duration: relativeDuration,
           trimIn: relativeTrimIn,
           speed: effectiveClipSpeed,
+          ...(clip.playbackMapping?.kind === "reverse" ? { reverse: true } : {}),
           volume,
           fadeIn,
           fadeOut,
@@ -233,11 +268,14 @@ export function getActiveAudioClips(
           eqMid: audio.effects?.eq?.mid,
           eqHigh: audio.effects?.eq?.high,
           noiseSuppression: audio.effects?.noiseSuppression,
-          volumeKeyframes,
+          volumeKeyframes: mergedVolumeKeyframes,
           channelMode: audio.channelConfig.mode,
           downmix: audio.channelConfig.downmix,
           channelMap: audio.channelConfig.channelMap,
           preservePitch: audio.speed.preservePitch,
+          truePeakDbtp: audio.effects?.loudnessNormalization?.enabled
+            ? audio.effects.loudnessNormalization.truePeakDbtp
+            : undefined,
         };
       })
       // A clip whose asset hasn't loaded yet passes clipHasAudio() (unprobed

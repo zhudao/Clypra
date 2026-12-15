@@ -210,6 +210,8 @@ export interface CreatorThumbnail {
   timestampMs: number;
   platformPreset: ThumbnailPlatformPreset;
   overlayLayers: ThumbnailOverlayLayer[];
+  /** Optional user-uploaded source image replacing the selected video frame. */
+  sourceImageDataUrl?: string;
   exportedDataUrl?: string;
   createdAt: number;
   updatedAt: number;
@@ -223,7 +225,8 @@ export type TrackType =
   | "filter"
   | "video-effect"
   | "body-effect"
-  | "animated-overlay";
+  | "animated-overlay"
+  | "adjustment";
 
 export type TrackHeightPreset = "small" | "medium" | "large";
 
@@ -359,6 +362,8 @@ export type ClipKind =
   | "body-effect"
   | "animated-overlay"
   | "smart-overlay"
+  | "drawing"
+  | "adjustment"
   | "compound";
 /** Semantic participation of a clip in the compositor. */
 export type ClipRole =
@@ -375,6 +380,7 @@ export type {
   SmartOverlayStyle,
   SmartOverlayPreset,
 } from "./smartOverlay";
+export * from "./drawing";
 
 // ─── Per-clip time remapping ──────────────────────────────────────────────────
 //
@@ -454,6 +460,8 @@ export interface Clip {
   height: number;
   opacity: number;
   rotation: number;
+  /** Vector drawing strokes stored normalized to the frame (kind === "drawing"). */
+  drawingStrokes?: import("./drawing").DrawingStroke[];
 
   // ── Time remapping ─────────────────────────────────────────────────────────
   /**
@@ -688,6 +696,11 @@ export interface StickerClip extends Clip {
   kind: "sticker";
 }
 
+export interface DrawingClip extends Clip {
+  kind: "drawing";
+  drawingStrokes: import("./drawing").DrawingStroke[];
+}
+
 export interface FilterClip extends Clip {
   kind: "filter";
   name: string;
@@ -871,6 +884,8 @@ export interface TimelineTransform {
   height: number;
   opacity: number;
   rotation: number;
+  /** Vector drawing strokes stored normalized to the frame (kind === "drawing"). */
+  drawingStrokes?: import("./drawing").DrawingStroke[];
   aspectRatioLocked?: boolean;
   sourceAspectRatio?: number;
   fitMode?: Clip["fitMode"];

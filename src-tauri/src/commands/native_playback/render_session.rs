@@ -1888,6 +1888,7 @@ impl NativeRenderSession {
                             false,
                         );
                         let ready_after_us = self.ready_after_us.load(Ordering::Acquire);
+                        #[cfg(any(debug_assertions, feature = "devlog"))]
                         crate::diagnostics::dev_log::push_json(
                             crate::diagnostics::dev_log_categories::DevLogCategory::General,
                             crate::diagnostics::dev_log_categories::DevLogLevel::Info,
@@ -2050,6 +2051,7 @@ mod tests {
             requested_at_ms: None,
             is_scrubbing: None,
             allow_keyframe_approx: None,
+            compare_wipe_x: None,
             lookahead_horizon_frames: None,
             lookahead_clamp_reason: None,
         };
