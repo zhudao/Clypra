@@ -16,6 +16,8 @@ export const EditorTab: React.FC = () => {
     defaultFrameRate,
     previewQuality,
     proxyEditingEnabled,
+    proxyResolution,
+    proxyPolicy,
     autoClearCacheOnProjectClose,
     experimentalFlags,
     setSnapToGrid,
@@ -23,6 +25,8 @@ export const EditorTab: React.FC = () => {
     setDefaultFrameRate,
     setPreviewQuality,
     setProxyEditingEnabled,
+    setProxyResolution,
+    setProxyPolicy,
     setAutoClearCacheOnProjectClose,
     setExperimentalFlag,
   } = useSettingsStore();
@@ -62,7 +66,7 @@ export const EditorTab: React.FC = () => {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-2">
       {/* Timeline Controls */}
       <section className="rounded-xl bg-surface-card border border-border-default/70 p-4 sm:p-5 shadow-xs">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-text-muted mb-2">
@@ -137,6 +141,65 @@ export const EditorTab: React.FC = () => {
               aria-label={t("settings.editor.proxyMode")}
             />
           </SettingRow>
+
+          {proxyEditingEnabled && (
+            <>
+              <SettingRow
+                label={t("settings.editor.proxyResolution")}
+                description={t("settings.editor.proxyResolutionDesc")}
+              >
+                <div className="flex rounded-lg overflow-hidden border border-border-default bg-surface-elevated p-0.5">
+                  {(["540p", "720p"] as const).map((res) => (
+                    <button
+                      key={res}
+                      type="button"
+                      onClick={() => setProxyResolution(res)}
+                      className={`px-3 py-1 text-xs font-medium rounded-md transition-all cursor-pointer ${
+                        proxyResolution === res
+                          ? "bg-accent-primary text-white shadow-xs font-semibold"
+                          : "text-text-muted hover:text-text-primary hover:bg-surface-hover"
+                      }`}
+                    >
+                      {res}
+                    </button>
+                  ))}
+                </div>
+              </SettingRow>
+
+              <SettingRow
+                label={t("settings.editor.proxyPolicy")}
+                description={t("settings.editor.proxyPolicyDesc")}
+              >
+                <div className="flex rounded-lg overflow-hidden border border-border-default bg-surface-elevated p-0.5">
+                  {(
+                    [
+                      {
+                        value: "auto",
+                        label: t("settings.editor.proxyPolicyAuto"),
+                      },
+                      {
+                        value: "always",
+                        label: t("settings.editor.proxyPolicyAlways"),
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setProxyPolicy(opt.value)}
+                      className={`px-3 py-1 text-xs font-medium rounded-md transition-all cursor-pointer ${
+                        proxyPolicy === opt.value
+                          ? "bg-accent-primary text-white shadow-xs font-semibold"
+                          : "text-text-muted hover:text-text-primary hover:bg-surface-hover"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </SettingRow>
+            </>
+          )}
 
           <SettingRow
             label={t("settings.editor.autoClearCache")}
@@ -255,7 +318,7 @@ export const EditorTab: React.FC = () => {
           {t("settings.editor.flagsTitle")}
         </h3>
         <div className="divide-y divide-border-subtle/50">
-          {(Object.values(FEATURE_FLAGS)).map((flag) => {
+          {Object.values(FEATURE_FLAGS).map((flag) => {
             const enabled = resolveFeatureFlag(flag.key, experimentalFlags);
             return (
               <SettingRow

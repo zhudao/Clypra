@@ -19,7 +19,10 @@ import { useAccountStore } from "./store/accountStore";
 import { usePrivateLibraryStore } from "./store/privateLibraryStore";
 import { ClosingProjectModal } from "./components/ui/ClosingProjectModal";
 import { CrashRecoveryDialog } from "./components/ui/CrashRecoveryDialog";
-import { UnsavedChangesDialog } from "@/components/ui/modals";
+import {
+  UnsavedChangesDialog,
+  KeyboardShortcutsModal,
+} from "@/components/ui/modals";
 import { ErrorBoundary } from "@/components/ErrorBoundary"; // Add root error boundary
 import {
   hasSnapshot,
@@ -33,7 +36,6 @@ import { useRecordingStore } from "@/store/recordingStore";
 import { FloatingWidget } from "@/components/ui/FloatingWidget";
 import { ScreenRecordingPreviewModal } from "@/components/ui/ScreenRecordingPreviewModal";
 import { useAutoUpdater } from "@/hooks/useAutoUpdater";
-import { useGpuTelemetryInit } from "@/hooks/useGpuTelemetryInit";
 import { UpdateModal } from "@/components/ui/primitives/UpdateModal";
 import { Toaster } from "sonner";
 import { ProjectLoadingModal } from "./components/ui/modals/ProjectLoadingModal";
@@ -69,6 +71,10 @@ const App = () => {
     setTransferModal,
     showAccountModal,
     toggleAccountModal,
+    showShortcutsModal,
+    toggleShortcutsModal,
+    setShortcutsModal,
+    openSettingsModal,
   } = useUIStore();
   const uiTheme = useSettingsStore((state) => state.uiTheme);
   const settingsWasOpenRef = useRef(showSettingsModal);
@@ -82,6 +88,28 @@ const App = () => {
     ((config: BenchRunConfig) => Promise<void>) | null
   >(null);
   const hasRunAutomatedBenchRef = useRef(false);
+
+  useEffect(() => {
+    const handleGlobalShortcutsOverlay = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (isTyping) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === "/") {
+        e.preventDefault();
+        toggleShortcutsModal();
+      } else if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        toggleShortcutsModal();
+      }
+    };
+    window.addEventListener("keydown", handleGlobalShortcutsOverlay);
+    return () =>
+      window.removeEventListener("keydown", handleGlobalShortcutsOverlay);
+  }, [toggleShortcutsModal]);
 
   useEffect(() => {
     if (!platform.isTauri()) return;
@@ -109,11 +137,31 @@ const App = () => {
 
   const { t } = useI18n();
 
-  // Initialize GPU telemetry with hardware diagnostics
-  useGpuTelemetryInit();
   const { isRecording, previewRecording, setPreviewRecording } =
     useRecordingStore();
   const autoUpdater = useAutoUpdater();
+
+  useEffect(() => {
+    const handleGlobalShortcutsOverlay = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (isTyping) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === "/") {
+        e.preventDefault();
+        toggleShortcutsModal();
+      } else if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        toggleShortcutsModal();
+      }
+    };
+    window.addEventListener("keydown", handleGlobalShortcutsOverlay);
+    return () =>
+      window.removeEventListener("keydown", handleGlobalShortcutsOverlay);
+  }, [toggleShortcutsModal]);
 
   useEffect(() => {
     const opened = showSettingsModal && !settingsWasOpenRef.current;
@@ -128,6 +176,28 @@ const App = () => {
 
   // Flush offline-queued private library creations whenever the app comes online while signed in
   useEffect(() => {
+    const handleGlobalShortcutsOverlay = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (isTyping) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === "/") {
+        e.preventDefault();
+        toggleShortcutsModal();
+      } else if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        toggleShortcutsModal();
+      }
+    };
+    window.addEventListener("keydown", handleGlobalShortcutsOverlay);
+    return () =>
+      window.removeEventListener("keydown", handleGlobalShortcutsOverlay);
+  }, [toggleShortcutsModal]);
+
+  useEffect(() => {
     const triggerSync = () => {
       if (useAccountStore.getState().token) {
         void usePrivateLibraryStore.getState().syncNow();
@@ -137,6 +207,28 @@ const App = () => {
     window.addEventListener("online", triggerSync);
     return () => window.removeEventListener("online", triggerSync);
   }, []);
+
+  useEffect(() => {
+    const handleGlobalShortcutsOverlay = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (isTyping) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === "/") {
+        e.preventDefault();
+        toggleShortcutsModal();
+      } else if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        toggleShortcutsModal();
+      }
+    };
+    window.addEventListener("keydown", handleGlobalShortcutsOverlay);
+    return () =>
+      window.removeEventListener("keydown", handleGlobalShortcutsOverlay);
+  }, [toggleShortcutsModal]);
 
   useEffect(() => {
     const initializeApp = async () => {
@@ -335,6 +427,28 @@ const App = () => {
   }, [setRecentProjects]);
 
   // ─── DEV MODE: Automated Resource Leak Detection ───────────────────────────
+  useEffect(() => {
+    const handleGlobalShortcutsOverlay = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (isTyping) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === "/") {
+        e.preventDefault();
+        toggleShortcutsModal();
+      } else if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        toggleShortcutsModal();
+      }
+    };
+    window.addEventListener("keydown", handleGlobalShortcutsOverlay);
+    return () =>
+      window.removeEventListener("keydown", handleGlobalShortcutsOverlay);
+  }, [toggleShortcutsModal]);
+
   useEffect(() => {
     if (!import.meta.env.DEV) return;
 
@@ -901,6 +1015,28 @@ const App = () => {
   runAutomatedBenchRef.current = runAutomatedBench;
 
   useEffect(() => {
+    const handleGlobalShortcutsOverlay = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (isTyping) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === "/") {
+        e.preventDefault();
+        toggleShortcutsModal();
+      } else if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        toggleShortcutsModal();
+      }
+    };
+    window.addEventListener("keydown", handleGlobalShortcutsOverlay);
+    return () =>
+      window.removeEventListener("keydown", handleGlobalShortcutsOverlay);
+  }, [toggleShortcutsModal]);
+
+  useEffect(() => {
     if (!pendingBenchConfig || isLoading) return;
     const config = pendingBenchConfig;
     setPendingBenchConfig(null);
@@ -1143,6 +1279,28 @@ const App = () => {
   // Intercept window close requests across OS platforms.
   // If dirty, prompt the user with UnsavedChangesDialog before quitting.
   useEffect(() => {
+    const handleGlobalShortcutsOverlay = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (isTyping) return;
+      if ((e.metaKey || e.ctrlKey) && e.key === "/") {
+        e.preventDefault();
+        toggleShortcutsModal();
+      } else if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        toggleShortcutsModal();
+      }
+    };
+    window.addEventListener("keydown", handleGlobalShortcutsOverlay);
+    return () =>
+      window.removeEventListener("keydown", handleGlobalShortcutsOverlay);
+  }, [toggleShortcutsModal]);
+
+  useEffect(() => {
     if (!platform.isTauri()) return;
 
     let unlistenCloseRequested: (() => void) | undefined;
@@ -1237,6 +1395,14 @@ const App = () => {
         </TooltipProvider>
       )}
       <SettingsModal isOpen={showSettingsModal} onClose={toggleSettingsModal} />
+      <KeyboardShortcutsModal
+        isOpen={showShortcutsModal}
+        onClose={() => setShortcutsModal(false)}
+        onCustomize={() => {
+          setShortcutsModal(false);
+          openSettingsModal("shortcuts");
+        }}
+      />
       <AccountModal isOpen={showAccountModal} onClose={toggleAccountModal} />
       <TransferPanel
         isOpen={showTransferModal}

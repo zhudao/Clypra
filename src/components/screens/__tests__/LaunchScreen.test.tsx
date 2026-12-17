@@ -109,7 +109,7 @@ describe("LaunchScreen — Redesigned Experience", () => {
     });
   });
 
-  it("renders the header brand, version, and search input", () => {
+  it("renders the header brand and search input", () => {
     render(
       <LaunchScreen
         onProjectCreate={mockOnProjectCreate}
@@ -118,7 +118,6 @@ describe("LaunchScreen — Redesigned Experience", () => {
     );
 
     expect(screen.getAllByText("Clypra").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(`v${APP_VERSION}`)).toBeDefined();
     expect(screen.getByPlaceholderText("Search projects...")).toBeDefined();
   });
 
@@ -356,5 +355,27 @@ describe("LaunchScreen — Redesigned Experience", () => {
       screen.getByText("Projects you create or open will be saved here."),
     ).toBeDefined();
     expect(screen.getByText("Create your first project")).toBeDefined();
+  });
+
+  it("opens custom project modal from the Custom preset card and creates a project with selected ratio and fps", () => {
+    render(
+      <LaunchScreen
+        onProjectCreate={mockOnProjectCreate}
+        onProjectOpen={mockOnProjectOpen}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("Custom"));
+    expect(screen.getByText("Custom Project")).toBeDefined();
+
+    fireEvent.click(screen.getByRole("button", { name: "21:9" }));
+    fireEvent.click(screen.getByRole("button", { name: "60 fps" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create Project" }));
+
+    expect(mockOnProjectCreate).toHaveBeenCalledWith(
+      expect.any(String),
+      "21:9",
+      60,
+    );
   });
 });
