@@ -33,6 +33,19 @@ export type { NativeFramesBySource };
 export const isTauriRuntime = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
+export interface DevLogUploadResult {
+  sessionId: string;
+  location: string;
+  archiveSize: number;
+}
+
+export async function uploadLatestDevLogSession(): Promise<DevLogUploadResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Diagnostic log upload requires the desktop runtime");
+  }
+  return invoke<DevLogUploadResult>("devlog_upload_latest_session");
+}
+
 export interface NativeMediaStream {
   index: number;
   type: "audio" | "video" | "data" | "subtitle" | "unknown";
@@ -1075,6 +1088,22 @@ export async function cancelNativePreviewRequests(
 export async function resetNativeRuntime(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("reset_native_preview_runtime");
+}
+
+/**
+ * Stop native preview before an application-close prompt or final exit.
+ *
+ * The order is intentional: remove the visible child surface first, invalidate
+ * queued work, stop audio, then reset the native render session and surface.
+ * Each step is best-effort so one stale IPC operation cannot leave the native
+ * preview above the close dialog or block application shutdown.
+ */
+export async function prepareNativeShutdown(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await hideNativeSurface().catch(() => undefined);
+  await cancelNativePreviewRequests(Number.MAX_SAFE_INTEGER).catch(() => undefined);
+  await stopNativeAudio().catch(() => undefined);
+  await resetNativeRuntime().catch(() => undefined);
 }
 
 function uint8ArrayToBase64(bytes: Uint8Array | Uint8ClampedArray): string {
