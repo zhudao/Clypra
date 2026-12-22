@@ -1,12 +1,105 @@
 use crate::native_audio::{
     decode_native_audio_clip, NativeAudioClipStatus, NativeAudioKeyframe, NativePcmClip,
+    WindowedAudioStream, AUDIO_STREAM_THRESHOLD_TICKS,
 };
 use futures_util::future::join_all;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+
+static STREAM_PREFETCH_PUMP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// 3 ms anti-click micro-fade applied automatically at hard clip boundaries
+/// when no explicit fade is configured and the clip is at least 20 ms long.
+/// Prevents audible DC-step pops at clip cuts, trims, and splits without
+/// altering user-facing fade parameters or breaking pure mixer unit-test math.
+pub(crate) const ANTI_CLICK_MICRO_FADE_TICKS: i64 = 3_000;
+const ANTI_CLICK_MIN_CLIP_DURATION_TICKS: i64 = 20_000;
+
+#[inline]
+pub(crate) fn effective_anti_click_fade_ticks(requested_ticks: i64, duration_ticks: i64) -> i64 {
+    let clamped = requested_ticks.max(0);
+    if clamped > 0 {
+        clamped
+    } else if duration_ticks >= ANTI_CLICK_MIN_CLIP_DURATION_TICKS {
+        ANTI_CLICK_MICRO_FADE_TICKS
+    } else {
+        0
+    }
+}
+
+/// Ensures all windowed-stream audio clips active at `position_ticks` have
+/// their current 8-second PCM chunk decoded and resident (with a bounded
+/// 250ms timeout so playback/seeking never deadlocks on a corrupt file), and
+/// kicks off background prefetch for upcoming chunks.
+pub(crate) async fn ensure_streams_ready_at(
+    app: &AppHandle,
+    position_ticks: i64,
+    prefetch_ahead: usize,
+) {
+    let targets = {
+        let Ok(clock) = audio_clock(app) else {
+            return;
+        };
+        let Ok(guard) = clock.lock() else {
+            return;
+        };
+        guard.active_stream_targets_at(position_ticks, 2_000_000)
+    };
+    if targets.is_empty() {
+        return;
+    }
+    // Spawn each chunk decode as a detached task so hitting the wait timeout
+    // NEVER cancels an in-flight FFmpeg decode (critical on slower Windows
+    // disks where a cold 8s MKV chunk may take 300-450ms).
+    let handles: Vec<_> = targets
+        .into_iter()
+        .map(|(stream, rel_ticks, speed)| {
+            tauri::async_runtime::spawn(async move {
+                let _ = stream.ensure_window_at(rel_ticks, speed, prefetch_ahead).await;
+            })
+        })
+        .collect();
+    let _ = tokio::time::timeout(Duration::from_millis(350), join_all(handles)).await;
+}
+
+fn start_stream_prefetch_pump(app: AppHandle) {
+    let epoch = STREAM_PREFETCH_PUMP_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            interval.tick().await;
+            if STREAM_PREFETCH_PUMP_EPOCH.load(Ordering::Acquire) != epoch {
+                break;
+            }
+            let (is_playing, targets) = {
+                let Ok(clock) = audio_clock(&app) else {
+                    break;
+                };
+                let Ok(guard) = clock.lock() else {
+                    continue;
+                };
+                let playing = guard.is_playing();
+                let pos = guard.position_ticks();
+                let targets = if playing {
+                    guard.active_stream_targets_at(pos, 20_000_000)
+                } else {
+                    Vec::new()
+                };
+                (playing, targets)
+            };
+            if !is_playing || targets.is_empty() {
+                continue;
+            }
+            for (stream, rel_ticks, speed) in targets {
+                let _ = stream.ensure_window_at(rel_ticks, speed, 2).await;
+            }
+        }
+    });
+}
 
 use super::audio_clock;
 use super::types::{NativeAudioClipFailure, NativeAudioClipRequest};
@@ -157,8 +250,8 @@ pub async fn load_native_audio_clip(
         duration_ticks,
         gain,
         pan,
-        fade_in_ticks,
-        fade_out_ticks,
+        effective_anti_click_fade_ticks(fade_in_ticks, duration_ticks),
+        effective_anti_click_fade_ticks(fade_out_ticks, duration_ticks),
         fade_in_curve,
         fade_out_curve,
         volume_keyframes,
@@ -190,7 +283,7 @@ pub async fn replace_native_audio_clips(
     log::debug!("[TR5] replace_native_audio_clips: {} clips requested", clips.len());
     
     let clock = audio_clock(&app)?;
-    let (sample_rate, channels) = {
+    let (sample_rate, channels, current_position_ticks) = {
         let mut clock_guard = clock
             .lock()
             .map_err(|_| "Native audio clock lock is poisoned".to_string())?;
@@ -202,6 +295,7 @@ pub async fn replace_native_audio_clips(
             status
                 .channels
                 .ok_or_else(|| "Native audio output did not report channel count".to_string())?,
+            clock_guard.position_ticks(),
         )
     };
 
@@ -229,8 +323,8 @@ pub async fn replace_native_audio_clips(
                     duration_ticks: request.duration_ticks,
                     gain: 0.0,
                     pan: request.pan.clamp(-1.0, 1.0),
-                    fade_in_ticks: request.fade_in_ticks.max(0),
-                    fade_out_ticks: request.fade_out_ticks.max(0),
+                    fade_in_ticks: effective_anti_click_fade_ticks(request.fade_in_ticks, request.duration_ticks),
+                    fade_out_ticks: effective_anti_click_fade_ticks(request.fade_out_ticks, request.duration_ticks),
                     fade_in_curve: request.fade_in_curve,
                     fade_out_curve: request.fade_out_curve,
                     volume_keyframes: request.volume_keyframes,
@@ -239,6 +333,7 @@ pub async fn replace_native_audio_clips(
                     channel_map: request.channel_map,
                     preserve_pitch: request.preserve_pitch,
                     clip_speed: request.clip_speed,
+                    stream: None,
                 };
             }
 
@@ -251,6 +346,66 @@ pub async fn replace_native_audio_clips(
                 _ => "auto".to_string(),
             };
             let decode_channels = resolve_decode_channels(&channel_mode, &downmix, channels);
+
+            // Long clips (> 16s) use windowed 8-second chunk streaming instead
+            // of decoding their entire PCM into RAM (eliminates 256 MiB cap
+            // truncation on 30-min/2-hr MKVs and keeps cold play latency ~20ms).
+            let effective_speed = request.clip_speed.max(0.001);
+            let source_duration_ticks = if request.duration_ticks > 0 {
+                ((request.duration_ticks as f64) * (effective_speed as f64))
+                    .round()
+                    .max(1.0) as i64
+            } else {
+                request.duration_ticks
+            };
+            if source_duration_ticks > AUDIO_STREAM_THRESHOLD_TICKS {
+                let stream = Arc::new(WindowedAudioStream::new(
+                    PathBuf::from(&request.path),
+                    request.clip_id.clone(),
+                    request.source_start_ticks,
+                    source_duration_ticks,
+                    sample_rate,
+                    decode_channels,
+                ));
+                let clip_start = request.timeline_start_ticks;
+                let clip_end = clip_start.saturating_add(request.duration_ticks.max(0));
+                if clip_end > current_position_ticks.saturating_sub(2_000_000)
+                    && clip_start <= current_position_ticks.saturating_add(16_000_000)
+                {
+                    let rel = current_position_ticks.saturating_sub(clip_start).max(0);
+                    if let Err(error) = stream.ensure_window_at(rel, request.clip_speed, 1).await {
+                        log::warn!(
+                            "[NativeAudio] Initial chunk decode failed for streamed clip {}: {}",
+                            request.clip_id,
+                            error
+                        );
+                    }
+                }
+                let mut volume_keyframes = request.volume_keyframes;
+                volume_keyframes.sort_by_key(|point| point.time);
+                return NativePcmClip {
+                    id: request.clip_id,
+                    sample_rate,
+                    channels: decode_channels,
+                    samples: Arc::from(Vec::<f32>::new()),
+                    timeline_start_ticks: request.timeline_start_ticks,
+                    duration_ticks: request.duration_ticks,
+                    gain: request.gain.clamp(0.0, 4.0),
+                    pan: request.pan.clamp(-1.0, 1.0),
+                    fade_in_ticks: effective_anti_click_fade_ticks(request.fade_in_ticks, request.duration_ticks),
+                    fade_out_ticks: effective_anti_click_fade_ticks(request.fade_out_ticks, request.duration_ticks),
+                    fade_in_curve: request.fade_in_curve,
+                    fade_out_curve: request.fade_out_curve,
+                    volume_keyframes,
+                    channel_mode,
+                    downmix,
+                    channel_map: request.channel_map.filter(|map| !map.is_empty()),
+                    preserve_pitch: request.preserve_pitch,
+                    clip_speed: request.clip_speed,
+                    stream: Some(stream),
+                };
+            }
+
             let cache_key = (
                 request.path.clone(),
                 request.source_start_ticks,
@@ -279,8 +434,8 @@ pub async fn replace_native_audio_clips(
                     duration_ticks: request.duration_ticks,
                     gain: request.gain.clamp(0.0, 4.0),
                     pan: request.pan.clamp(-1.0, 1.0),
-                    fade_in_ticks: request.fade_in_ticks.max(0),
-                    fade_out_ticks: request.fade_out_ticks.max(0),
+                    fade_in_ticks: effective_anti_click_fade_ticks(request.fade_in_ticks, request.duration_ticks),
+                    fade_out_ticks: effective_anti_click_fade_ticks(request.fade_out_ticks, request.duration_ticks),
                     fade_in_curve: request.fade_in_curve,
                     fade_out_curve: request.fade_out_curve,
                     volume_keyframes,
@@ -289,6 +444,7 @@ pub async fn replace_native_audio_clips(
                     channel_map: request.channel_map.filter(|map| !map.is_empty()),
                     preserve_pitch: request.preserve_pitch,
                     clip_speed: request.clip_speed,
+                    stream: None,
                 };
             }
 
@@ -300,8 +456,8 @@ pub async fn replace_native_audio_clips(
                 request.duration_ticks,
                 request.gain,
                 request.pan,
-                request.fade_in_ticks,
-                request.fade_out_ticks,
+                effective_anti_click_fade_ticks(request.fade_in_ticks, request.duration_ticks),
+                effective_anti_click_fade_ticks(request.fade_out_ticks, request.duration_ticks),
                 request.fade_in_curve,
                 request.fade_out_curve,
                 request.volume_keyframes,
@@ -355,6 +511,7 @@ pub async fn replace_native_audio_clips(
                         channel_map: None,
                         preserve_pitch: false,
                         clip_speed: 1.0,
+                        stream: None,
                     }
                 }
             }
@@ -409,10 +566,16 @@ pub async fn replace_native_audio_clips(
             .map(|s| (&s.id, s.duration_ticks))
             .collect::<Vec<_>>()
     );
+    let has_streamed = decoded.iter().any(|clip| clip.stream.is_some());
     clock
         .lock()
         .map_err(|_| "Native audio clock lock is poisoned".to_string())?
         .replace_clips(decoded)?;
+    if has_streamed {
+        start_stream_prefetch_pump(app);
+    } else {
+        STREAM_PREFETCH_PUMP_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
     Ok(statuses)
 }
 
@@ -436,8 +599,8 @@ pub fn update_native_audio_clip_parameters(
             &clip_id,
             gain,
             pan,
-            fade_in_ticks,
-            fade_out_ticks,
+            if fade_in_ticks > 0 { fade_in_ticks } else { ANTI_CLICK_MICRO_FADE_TICKS },
+            if fade_out_ticks > 0 { fade_out_ticks } else { ANTI_CLICK_MICRO_FADE_TICKS },
             fade_in_curve,
             fade_out_curve,
             volume_keyframes,
@@ -464,8 +627,8 @@ pub fn update_native_audio_clip_parameters_batch(
             &update.clip_id,
             update.gain,
             update.pan,
-            update.fade_in_ticks,
-            update.fade_out_ticks,
+            if update.fade_in_ticks > 0 { update.fade_in_ticks } else { ANTI_CLICK_MICRO_FADE_TICKS },
+            if update.fade_out_ticks > 0 { update.fade_out_ticks } else { ANTI_CLICK_MICRO_FADE_TICKS },
             update.fade_in_curve,
             update.fade_out_curve,
             update.volume_keyframes,
@@ -578,5 +741,16 @@ mod tests {
             2.0f32.to_bits(),
         );
         assert!(cache_get_or_slice(&speed_key, 2.0).is_none());
+    }
+
+    #[test]
+    fn anti_click_fade_ticks_adds_3ms_floor_only_for_unconfigured_real_clips() {
+        // Explicit user fade is preserved verbatim.
+        assert_eq!(effective_anti_click_fade_ticks(250_000, 1_000_000), 250_000);
+        // Unconfigured fade on a normal clip (>= 20 ms) gets 3 ms micro-fade.
+        assert_eq!(effective_anti_click_fade_ticks(0, 1_000_000), ANTI_CLICK_MICRO_FADE_TICKS);
+        assert_eq!(effective_anti_click_fade_ticks(-10, 20_000), ANTI_CLICK_MICRO_FADE_TICKS);
+        // Very short impulse clip (< 20 ms) stays 0 so it is not attenuated away.
+        assert_eq!(effective_anti_click_fade_ticks(0, 10_000), 0);
     }
 }

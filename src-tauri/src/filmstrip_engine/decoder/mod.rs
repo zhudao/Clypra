@@ -846,12 +846,22 @@ impl VideoDecoder {
         if let Some(p) = purpose {
             probe_guard.set_purpose(p);
         }
-        let input_ctx = match ffmpeg::format::input(&path) {
-            Ok(ctx) => ctx,
-            Err(e) => {
-                probe_guard.set_ok(false);
-                return Err(format!("Cannot open: {}", e));
-            }
+        // Bound FFmpeg stream-info probing on preview/filmstrip opens so cold
+        // 4K MP4s and 1-hour MKVs do not scan 5 MB / 5s of packets before the
+        // first frame. Fall back to default probing if a container needs more
+        // bytes to expose its video stream.
+        let mut fast_opts = ffmpeg::Dictionary::new();
+        fast_opts.set("probesize", "1048576");
+        fast_opts.set("analyzeduration", "500000");
+        let input_ctx = match ffmpeg::format::input_with_dictionary(&path, fast_opts) {
+            Ok(ctx) if ctx.streams().best(ffmpeg::media::Type::Video).is_some() => ctx,
+            _ => match ffmpeg::format::input(&path) {
+                Ok(ctx) => ctx,
+                Err(e) => {
+                    probe_guard.set_ok(false);
+                    return Err(format!("Cannot open: {}", e));
+                }
+            },
         };
         let file_size = std::fs::metadata(path).ok().map(|m| m.len());
         let media_loc = crate::cold_start::classify_media_location(std::path::Path::new(path));
@@ -1353,6 +1363,25 @@ impl VideoDecoder {
         }
 
         let hwctx = (*frames_ctx).hwctx as *mut AVD3D11VAFramesContext;
+        // On dual-GPU Windows laptops (NVIDIA Optimus / AMD Switchable), if D3D11VA
+        // fell back to a different physical adapter than wgpu DX12, do not request
+        // SHARED_NTHANDLE (cross-adapter shared handles fail on import).
+        let (decode_vendor, decode_device) = Self::d3d11va_adapter_ids((*ctx).hw_device_ctx);
+        let adapter_matches_wgpu = match (decode_vendor, decode_device) {
+            (Some(v), Some(d)) => {
+                crate::wgpu_compositor::adapter_selector::is_selected_adapter_match(v, d)
+            }
+            _ => true,
+        };
+        if !adapter_matches_wgpu {
+            log::warn!(
+                "[VideoDecoder] D3D11VA adapter ({:?}:{:?}) differs from wgpu DX12 adapter; skipping SHARED_NTHANDLE to avoid cross-adapter DXGI failures",
+                decode_vendor,
+                decode_device
+            );
+            ffmpeg::ffi::av_buffer_unref(&mut frames_ref);
+            return;
+        }
         if !hwctx.is_null() {
             // D3D11_RESOURCE_MISC_SHARED (0x2) | D3D11_RESOURCE_MISC_SHARED_NTHANDLE (0x800)
             (*hwctx).misc_flags |= 0x802;

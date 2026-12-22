@@ -1,6 +1,7 @@
 use crate::native_core::NativeSurfaceProbe;
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use tauri::Window;
 
 /// Owns the native surface for the lifetime of the preview session. The
@@ -17,6 +18,12 @@ pub struct NativeSurfaceRuntime {
     pub(super) last_presentation_sequence: u64,
     pub(super) runtime_epoch: u64,
     pub(super) is_shown: AtomicBool,
+    /// Monotonic counter guarding fire-and-forget `run_on_main_thread` show/hide
+    /// closures so out-of-order main-thread execution cannot resurrect a hidden
+    /// surface or hide a newly shown surface.
+    pub(super) visibility_epoch: Arc<AtomicU64>,
+    pub(super) consecutive_recovery_failures: u32,
+    pub(super) device_lost: bool,
 }
 
 /// Snapshot of native surface lifecycle state attached to a failed
@@ -48,6 +55,9 @@ impl NativeSurfaceRuntime {
             last_presentation_sequence: 0,
             runtime_epoch: 0,
             is_shown: AtomicBool::new(false),
+            visibility_epoch: Arc::new(AtomicU64::new(0)),
+            consecutive_recovery_failures: 0,
+            device_lost: false,
         }
     }
 
@@ -66,6 +76,8 @@ impl NativeSurfaceRuntime {
 
         match surface.get_current_texture() {
             Ok(texture) => {
+                self.consecutive_recovery_failures = 0;
+                self.device_lost = false;
                 self.output_in_flight.store(true, Ordering::Release);
                 Ok(texture)
             }
@@ -78,18 +90,53 @@ impl NativeSurfaceRuntime {
                     .ok_or_else(|| "Native surface has no recovery configuration".to_string())?
                     .clone();
                 surface.configure(device, &configuration);
-                surface
-                    .get_current_texture()
-                    .inspect(|_| {
+                match surface.get_current_texture() {
+                    Ok(texture) => {
+                        self.consecutive_recovery_failures = 0;
+                        self.device_lost = false;
                         self.output_in_flight.store(true, Ordering::Release);
-                    })
-                    .map_err(|error| format!("Native surface recovery failed: {error}"))
+                        Ok(texture)
+                    }
+                    Err(error) => {
+                        self.consecutive_recovery_failures =
+                            self.consecutive_recovery_failures.saturating_add(1);
+                        if self.consecutive_recovery_failures >= 2 {
+                            self.device_lost = true;
+                            #[cfg(any(debug_assertions, feature = "devlog"))]
+                            crate::diagnostics::dev_log::push_json(
+                                crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
+                                crate::diagnostics::dev_log_categories::DevLogLevel::Warn,
+                                "gpu.surface_device_lost",
+                                serde_json::json!({
+                                    "error": format!("{error}"),
+                                    "consecutiveFailures": self.consecutive_recovery_failures,
+                                }),
+                            );
+                            Err(format!(
+                                "DEVICE_LOST: Native surface recovery failed repeatedly ({error})"
+                            ))
+                        } else {
+                            Err(format!("Native surface recovery failed: {error}"))
+                        }
+                    }
+                }
             }
             Err(wgpu::SurfaceError::Timeout) => {
                 Err("Native surface acquisition timed out".to_string())
             }
             Err(wgpu::SurfaceError::OutOfMemory) => {
-                Err("Native surface ran out of memory".to_string())
+                self.device_lost = true;
+                #[cfg(any(debug_assertions, feature = "devlog"))]
+                crate::diagnostics::dev_log::push_json(
+                    crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
+                    crate::diagnostics::dev_log_categories::DevLogLevel::Warn,
+                    "gpu.surface_device_lost",
+                    serde_json::json!({
+                        "error": "OutOfMemory",
+                        "consecutiveFailures": self.consecutive_recovery_failures.saturating_add(1),
+                    }),
+                );
+                Err("DEVICE_LOST: Native surface ran out of memory".to_string())
             }
         }
     }
@@ -140,6 +187,11 @@ impl NativeSurfaceRuntime {
         self.is_shown.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn visibility_epoch(&self) -> u64 {
+        self.visibility_epoch.load(Ordering::Acquire)
+    }
+
     pub(crate) fn show_surface(&self) -> Result<(), String> {
         if self.is_shown.load(Ordering::Acquire) {
             return Ok(());
@@ -160,12 +212,19 @@ impl NativeSurfaceRuntime {
         // resolve on the next session.
         let sw = surface_window.clone();
         let parent_window = self.parent_window.clone();
+        let visibility_epoch = Arc::clone(&self.visibility_epoch);
+        let expected_epoch = visibility_epoch.fetch_add(1, Ordering::AcqRel) + 1;
 
         #[cfg(target_os = "macos")]
         let parent_clone = parent_window.clone();
 
         surface_window
             .run_on_main_thread(move || {
+                // Abort if a newer hide_surface(), show_surface(), or reset
+                // superseded this queued main-thread task before it ran.
+                if visibility_epoch.load(Ordering::Acquire) != expected_epoch {
+                    return;
+                }
                 let parent_focused_before = parent_window
                     .as_ref()
                     .and_then(|window| window.is_focused().ok());
@@ -241,7 +300,11 @@ impl NativeSurfaceRuntime {
                     }
                 }
 
-                let parent_focus_restored = if show_ok {
+                let surface_focused_after = sw.is_focused().ok();
+                let parent_focus_restored = if show_ok
+                    && parent_focused_before == Some(true)
+                    && surface_focused_after == Some(true)
+                {
                     parent_window
                         .as_ref()
                         .map(|parent| parent.set_focus().is_ok())
@@ -274,17 +337,23 @@ impl NativeSurfaceRuntime {
     }
 
     pub(crate) fn hide_surface(&self) -> Result<(), String> {
-        // Set is_shown to false immediately (before dispatch) so that concurrent
-        // render frames see the surface as hidden and stop attempting to present.
+        // Set is_shown to false and advance visibility_epoch immediately (before
+        // dispatch) so concurrent render frames see the surface as hidden AND any
+        // earlier queued show_surface() closure on the main thread aborts safely.
         // window.hide() is dispatched to the main thread per Invariant 16.
         self.is_shown.store(false, Ordering::Release);
+        let expected_epoch = self.visibility_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(window) = &self.surface_window {
             let w = window.clone();
+            let visibility_epoch = Arc::clone(&self.visibility_epoch);
             #[cfg(target_os = "macos")]
             let parent_clone = self.parent_window.clone();
             // run_on_main_thread failure (e.g. event loop shut down) is non-fatal
             // for hide — the window will be destroyed with the session anyway.
             let _ = window.run_on_main_thread(move || {
+                if visibility_epoch.load(Ordering::Acquire) != expected_epoch {
+                    return;
+                }
                 #[cfg(target_os = "macos")]
                 unsafe {
                     if let Some(parent) = &parent_clone {
@@ -327,6 +396,8 @@ impl NativeSurfaceRuntime {
     #[cfg(test)]
     pub(crate) fn clear_for_test(&mut self) {
         self.output_in_flight.store(false, Ordering::Release);
+        self.is_shown.store(false, Ordering::Release);
+        self.visibility_epoch.fetch_add(1, Ordering::AcqRel);
         self.surface = None;
         self.surface_window = None;
         self.parent_window = None;
@@ -342,6 +413,8 @@ impl NativeSurfaceRuntime {
         &mut self,
     ) -> (Option<wgpu::Surface<'static>>, Option<Window>) {
         self.output_in_flight.store(false, Ordering::Release);
+        self.is_shown.store(false, Ordering::Release);
+        self.visibility_epoch.fetch_add(1, Ordering::AcqRel);
         let surface = self.surface.take();
         let surface_window = self.surface_window.take();
         self.parent_window = None;
