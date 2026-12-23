@@ -18,6 +18,9 @@ import {
 } from "../animation/glyphAnimator";
 import { getTextAnimationPreset } from "../../features/text-animations/animationCatalog";
 import { applySoftwareBlurRGBA, quantizeBlurRadius } from "./softwareBlur";
+import { renderRichTextRuns } from "./richTextRuns";
+import { buildWordTimedRuns } from "./wordTimedText";
+import { evaluateTextFinishing } from "./textFinishing";
 
 
 
@@ -66,6 +69,9 @@ export function _buildTextAlphaCacheKey(
     layer.fontWeight,
     layer.fontStyle,
     layer.text,
+    layer.textRuns,
+    layer.wordTiming,
+    layer.textFinishing,
     layer.textTransform,
     layer.textDecoration,
     layer.textRole,
@@ -1189,6 +1195,28 @@ export async function rasterizeTextLayer(ctx: CanvasRenderingContext2D | Offscre
         !layer.background?.bubblePresetId &&
         (backgroundGeometry.style === "split" || backgroundGeometry.yOffset !== 50),
     );
+    // Release 8k: Apply animated letter spacing & reveal wipe clip if configured
+    const evaluatedFinishing = evaluateTextFinishing(
+      layer.textFinishing,
+      typeof layer.time === "number" && Number.isFinite(layer.time) ? layer.time : 0,
+    );
+    const effectiveEngineConfig =
+      evaluatedFinishing.letterSpacing !== undefined
+        ? { ...engineConfig, letterSpacing: evaluatedFinishing.letterSpacing }
+        : engineConfig;
+    const hasWipeClip = Boolean(evaluatedFinishing.wipeClip);
+    if (hasWipeClip && evaluatedFinishing.wipeClip) {
+      offCtx.save();
+      offCtx.beginPath();
+      offCtx.rect(
+        evaluatedFinishing.wipeClip.x * unscaledOffW,
+        evaluatedFinishing.wipeClip.y * unscaledOffH,
+        evaluatedFinishing.wipeClip.width * unscaledOffW,
+        evaluatedFinishing.wipeClip.height * unscaledOffH,
+      );
+      offCtx.clip();
+    }
+
     if (activeGlyphAnimation) {
       if (backgroundGeometry && layer.background && !layer.background.bubblePresetId) {
         const textOnlyCanvas = CanvasDevice.acquire(unscaledOffW, unscaledOffH);
@@ -1256,6 +1284,41 @@ export async function rasterizeTextLayer(ctx: CanvasRenderingContext2D | Offscre
         });
       }
       Promise.resolve().then(() => CanvasDevice.release(textOnlyCanvas));
+    } else if (layer.wordTiming?.enabled) {
+      const localTime =
+        typeof layer.time === "number" && Number.isFinite(layer.time)
+          ? layer.time
+          : 0;
+      const resolved = buildWordTimedRuns(
+        layer.text || "",
+        localTime,
+        layer.wordTiming,
+        {
+          words: (layer as any).words,
+          clipDuration: layer.clipDuration,
+          clipStartTime: layer.clipStartTime,
+          baseRuns: layer.textRuns,
+        },
+      );
+      renderRichTextRuns(
+        offCtx,
+        {
+          ...layer,
+          text: resolved.text,
+          textRuns: resolved.runs,
+        },
+        effectiveEngineConfig,
+        unscaledOffW,
+        unscaledOffH,
+      );
+    } else if (layer.textRuns && layer.textRuns.length > 0) {
+      renderRichTextRuns(
+        offCtx,
+        layer,
+        effectiveEngineConfig,
+        unscaledOffW,
+        unscaledOffH,
+      );
     } else {
       renderTextEffectToCanvas(offCtx, {
         source: sceneDoc,
@@ -1263,6 +1326,9 @@ export async function rasterizeTextLayer(ctx: CanvasRenderingContext2D | Offscre
       });
     }
     renderTextUnderline(offCtx, layer, decorationConfig);
+    if (hasWipeClip) {
+      offCtx.restore();
+    }
 
     // Build a compact key from the inputs that determine rendered pixels.
     // Avoids importing buildNativeTextRasterKey (cycle risk) while still

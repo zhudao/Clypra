@@ -19,7 +19,7 @@ This skill guides coding agents through applying verified media-engineering conc
 > **Separation of Domain Guidance vs Current Implementation**:
 > This skill defines universal NLE domain principles and constraints.
 > For Clypra's *current* module ownership, time representations, and concrete implementations, consult the companion specification:
-> [`docs/engineering/nle-architecture-and-semantics.md`](file:///Users/AIEraDev/Documents/clypra-family/clypra/docs/engineering/nle-architecture-and-semantics.md)
+> [`docs/engineering/nle-architecture-and-semantics.md`](../../../docs/engineering/nle-architecture-and-semantics.md)
 
 ---
 
@@ -38,7 +38,7 @@ Activate this skill whenever a task touches:
 ## When NOT to Activate This Skill
 - Application theme or styling changes unrelated to timeline visuals.
 - Packaging scripts, CI pipeline configuration, or non-media documentation.
-- Small localized bug fixes where domain behavior is already established (use `bugfix-regression`).
+- Small localized bug fixes where domain behavior is already established (use `testing-regression`).
 
 ---
 

@@ -9,6 +9,7 @@
  */
 
 import React, { useMemo } from "react";
+import { CustomSelect } from "@/components/ui/primitives/CustomSelect";
 import { useI18n } from "@/i18n";
 import {
   AlignLeft,
@@ -34,6 +35,7 @@ import { getPlaybackClock } from "@/core/playback/PlaybackClock";
 import type { TextClip } from "@/types";
 import { PropertySlider } from "../../primitives/PropertySlider";
 import { NumericControl } from "../../primitives/NumericControl";
+import { SliderTrack } from "../../primitives/SliderTrack";
 import { KeyframeNavControls } from "../../primitives/KeyframeNavControls";
 import {
   GOOGLE_FONTS,
@@ -206,46 +208,53 @@ export const TextBasicTab: React.FC<TextBasicTabProps> = ({
       {/* Font family */}
       <div className="flex items-center justify-between gap-3">
         <label className="text-xs text-text-secondary shrink-0 w-20">{t("properties.text.font")}</label>
-        <div className="relative flex-1">
-          <select
+        <div
+          className="relative flex-1"
+          onFocus={handleFontPickerPrewarm}
+          onPointerEnter={handleFontPickerPrewarm}
+        >
+          <CustomSelect
+            aria-label={t("properties.text.font")}
             value={selectedFont}
-            onChange={(e) =>
-              handleCustomStyleUpdate("fontFamily", e.target.value)
-            }
-            onFocus={handleFontPickerPrewarm}
-            onPointerEnter={handleFontPickerPrewarm}
-            className="w-full bg-surface-input hover:bg-surface-hover border border-border-default rounded-md px-3 py-1.5 text-xs text-text-primary outline-none focus:border-accent-primary/50 cursor-pointer appearance-none transition-colors pr-8"
-          >
-            {!nativeDesktop && (
-              <optgroup label="System Fonts">
-                {SYSTEM_FONTS.map((f) => (
-                  <option key={f.value} value={f.value}>
-                    {f.label}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-            <optgroup
-              label={nativeDesktop ? "Native Fonts" : "Google Web Fonts"}
-            >
-              {selectedFontIsUnavailableNatively && (
-                <option value={selectedFont} disabled>
-                  {selectedFont} (not supported natively)
-                </option>
-              )}
-              {GOOGLE_FONTS.filter(
-                (font) =>
-                  !nativeDesktop || nativeFontIds.has(font.value.toLowerCase()),
-              ).map((f) => (
-                <option key={f.value} value={f.value}>
-                  {f.label}
-                </option>
-              ))}
-            </optgroup>
-          </select>
-          <div className="absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none text-text-muted flex flex-col items-center">
-            <ChevronsUpDown className="w-3.5 h-3.5" />
-          </div>
+            onChange={(val) => handleCustomStyleUpdate("fontFamily", val)}
+            groups={[
+              ...(!nativeDesktop
+                ? [
+                    {
+                      label: "System Fonts",
+                      options: SYSTEM_FONTS.map((f) => ({
+                        value: f.value,
+                        label: f.label,
+                        style: { fontFamily: f.value },
+                      })),
+                    },
+                  ]
+                : []),
+              {
+                label: nativeDesktop ? "Native Fonts" : "Google Web Fonts",
+                options: [
+                  ...(selectedFontIsUnavailableNatively
+                    ? [
+                        {
+                          value: selectedFont,
+                          label: `${selectedFont} (not supported natively)`,
+                          disabled: true,
+                        },
+                      ]
+                    : []),
+                  ...GOOGLE_FONTS.filter(
+                    (font) =>
+                      !nativeDesktop ||
+                      nativeFontIds.has(font.value.toLowerCase()),
+                  ).map((f) => ({
+                    value: f.value,
+                    label: f.label,
+                    style: { fontFamily: f.value },
+                  })),
+                ],
+              },
+            ]}
+          />
         </div>
       </div>
 
@@ -271,16 +280,13 @@ export const TextBasicTab: React.FC<TextBasicTabProps> = ({
         <label className="text-xs text-text-secondary shrink-0 w-20">
           {t("properties.text.fontSize")}
         </label>
-        <div className="flex-1 flex items-center">
-          <input
-            type="range"
+        <div className="flex-1 min-w-0">
+          <SliderTrack
+            value={textClip.fontSize || 48}
             min={10}
             max={300}
-            value={textClip.fontSize || 48}
-            onChange={(e) =>
-              handleCustomStyleUpdate("fontSize", Number(e.target.value))
-            }
-            className="w-full h-1 bg-border-default rounded-full appearance-none outline-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3.5 [&::-webkit-slider-thumb]:h-3.5 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-accent-primary [&::-webkit-slider-thumb]:shadow-md [&::-webkit-slider-thumb]:cursor-pointer [&::-moz-range-thumb]:w-3.5 [&::-moz-range-thumb]:h-3.5 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-accent-primary [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:cursor-pointer"
+            step={1}
+            onChange={(v) => handleCustomStyleUpdate("fontSize", Math.round(v))}
           />
         </div>
         <NumericControl
