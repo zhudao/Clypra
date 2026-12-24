@@ -826,6 +826,22 @@ export interface TextFinishingConfig {
   };
 }
 
+/** Persisted visual motion controls for cinematic text packs. */
+export type CinematicMotionEasing = TextAnimation["easing"];
+
+export interface CinematicMotionConfig {
+  /** Master visual speed multiplier. Values above 1 play transitions faster. */
+  speed?: number;
+  /** Easing used by cinematic word and finishing transitions. */
+  easing?: CinematicMotionEasing;
+  /** Blend window around each word timestamp, in seconds. */
+  wordTransitionDuration?: number;
+}
+
+/**
+ * Persisted configuration for cinematic text that reveals speech-sized lines
+ * consecutively inside one TextClip.
+ */
 /**
  * Styling applied to words in a specific transcript timing state (Release 8c).
  */
@@ -934,10 +950,14 @@ export interface TextClip extends Clip {
   blur?: number;
   /** Optional full-frame video dim & blur behind this text clip. */
   backdrop?: TextBackdropConfig;
+  /** Persisted visual timing controls for cinematic text motion. */
+  cinematicMotion?: CinematicMotionConfig;
   /** Optional per-word/per-range rich text runs (Release 8b mixed-style phrases). */
   textRuns?: TextRun[];
   /** Optional word-timed text state styling (Release 8c). */
   wordTiming?: WordTimingConfig;
+  /** Persisted Release 8f cinematic style-pack selection. */
+  cinematicStylePackId?: string;
   /** Optional text finishing effects (Release 8k). */
   textFinishing?: TextFinishingConfig;
   stroke?: {

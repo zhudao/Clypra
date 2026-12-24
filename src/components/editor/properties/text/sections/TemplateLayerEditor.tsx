@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef } from "react";
 import { CustomSelect } from "@/components/ui/primitives/CustomSelect";
-import { Type, ChevronDown, ChevronUp } from "lucide-react";
+import { Type } from "lucide-react";
+import { ChevronDownIcon, ChevronUpIcon } from "@/components/ui/icons";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { resolveTextTemplateArtifact } from "@clypra-studio/engine";
@@ -12,6 +13,7 @@ import {
 interface TemplateLayerEditorProps {
   template: any;
   customization: any;
+  templateControlValues?: Record<string, unknown>;
   onChange: (customization: any) => void;
 }
 
@@ -25,6 +27,61 @@ interface TemplateLayerItem {
   defaultFontFamily: string;
   defaultFitPolicy: "wrap" | "shrink" | "expand-panel" | "clip";
 }
+
+interface TemplateControlTarget {
+  id: string;
+  type?: string;
+  target?: {
+    nodeId?: string;
+    propertyPath?: string;
+  };
+  targetNodeId?: string;
+  targetProperty?: string;
+}
+
+export const shouldUseCompactTemplateControls = (
+  template: unknown,
+  layerCount: number,
+): boolean => {
+  const artifact = resolveTextTemplateArtifact(template);
+  const controls = Array.isArray(artifact?.controls)
+    ? (artifact.controls as TemplateControlTarget[])
+    : [];
+  const textNodeIds = new Set(
+    (artifact?.document?.nodes ?? [])
+      .filter((node: any) => node.type === "text")
+      .map((node: any) => node.id),
+  );
+  if (layerCount < 2 || layerCount > 4 || controls.length < 2 || controls.length > 8) {
+    return false;
+  }
+
+  const eligibility = controls.map((control) => {
+    if (control.type !== "text" && control.type !== "color" && control.type !== "number") return false;
+    const targetNodeId = control.target?.nodeId ?? control.targetNodeId;
+    const targetProperty = control.target?.propertyPath ?? control.targetProperty;
+    return (control.type === "number" && (targetProperty === "timing.revealDuration" || targetProperty === "layout.lineGap")) ||
+      (Boolean(targetNodeId) && textNodeIds.has(targetNodeId) &&
+      Boolean(targetProperty) &&
+      (targetProperty === "text" ||
+        targetProperty === "style.textColor" ||
+        targetProperty === "style.fillColor"));
+  });
+  const eligible = eligibility.every(Boolean);
+  return controls.some((control) => control.type === "color") && eligible;
+};
+
+const COMPACT_INPUT_CLASS =
+  "h-8 w-full rounded-md border border-border-default bg-surface-input px-2.5 text-xs text-text-primary outline-none transition-colors hover:border-border-strong focus:border-accent-primary selectable";
+
+const SectionHeading: React.FC<{ children: React.ReactNode }> = ({ children }) => (
+  <div className="flex items-center gap-2">
+    <span className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+      {children}
+    </span>
+    <span className="h-px flex-1 bg-border-default/60" aria-hidden="true" />
+  </div>
+);
 
 const TemplateLayerTextInput = React.memo<{
   value: string;
@@ -63,6 +120,7 @@ const TemplateLayerTextInput = React.memo<{
 export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
   template,
   customization = {},
+  templateControlValues = {},
   onChange,
 }) => {
   const { t } = useI18n();
@@ -107,6 +165,39 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
     }
 
     return [];
+  }, [template]);
+
+  const useCompactControls = useMemo(
+    () => shouldUseCompactTemplateControls(template, layers.length),
+    [template, layers.length],
+  );
+
+  const compactColorNodeIds = useMemo(() => {
+    const artifact = resolveTextTemplateArtifact(template);
+    const controls = Array.isArray(artifact?.controls)
+      ? (artifact.controls as TemplateControlTarget[])
+      : [];
+    return new Set(
+      controls
+        .filter((control) => control.type === "color")
+        .map((control) => control.target?.nodeId ?? control.targetNodeId)
+        .filter((nodeId): nodeId is string => Boolean(nodeId)),
+    );
+  }, [template]);
+
+  const compactTimingControls = useMemo(() => {
+    const artifact = resolveTextTemplateArtifact(template);
+    const controls = Array.isArray(artifact?.controls)
+      ? (artifact.controls as TemplateControlTarget[])
+      : [];
+    return controls.filter(
+      (control) =>
+        control.type === "number" &&
+        ((control.target?.propertyPath ?? control.targetProperty) ===
+          "timing.revealDuration" ||
+          (control.target?.propertyPath ?? control.targetProperty) ===
+            "layout.lineGap"),
+    );
   }, [template]);
 
   // Automatically expand the first layer when loaded
@@ -171,6 +262,8 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
       nextCustomization.primaryColor = color;
     } else if (role === "secondary") {
       nextCustomization.secondaryColor = color;
+    } else if (role === "accent") {
+      nextCustomization.accentColor = color;
     }
 
     nextCustomization.layerColors = {
@@ -208,12 +301,129 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
   }
 
   return (
-    <div className="space-y-2 select-none">
-      <div className="text-[10px] font-semibold text-text-secondary uppercase tracking-wider mb-2">
-        {t("properties.template.layers")}
-      </div>
+    <div
+      className="space-y-2 select-none"
+      data-testid={useCompactControls ? "template-compact-controls" : "template-layer-editor"}
+    >
+      {!useCompactControls && (
+        <div className="text-[10px] font-semibold text-text-secondary uppercase tracking-wider mb-2">
+          {t("properties.template.layers")}
+        </div>
+      )}
 
-      {layers.map((layer) => {
+      {useCompactControls && (
+        <div className="space-y-4">
+          <SectionHeading>{t("properties.template.textSection")}</SectionHeading>
+          <div className="space-y-2.5">
+          {layers.map((layer) => {
+            const roleTextFallback =
+              layer.role === "primary" || layer.id === layers[0]?.id
+                ? customization.primaryText
+                : layer.role === "secondary"
+                  ? customization.secondaryText
+                  : layer.role === "accent"
+                    ? customization.accentText
+                    : undefined;
+            const currentText =
+              customization.layerTexts?.[layer.id] !== undefined
+                ? customization.layerTexts[layer.id]
+                : roleTextFallback ?? layer.defaultText;
+            const currentColor =
+              customization.layerColors?.[layer.id] !== undefined
+                ? customization.layerColors[layer.id]
+                : layer.defaultColor;
+
+            return (
+              <div key={layer.id} className="space-y-1">
+                <label className="block text-[11px] font-medium text-text-secondary">
+                  {layer.name}
+                </label>
+                <div className="relative">
+                  <input
+                    aria-label={layer.name}
+                    type="text"
+                    value={currentText}
+                    onChange={(event) =>
+                      handleLayerTextChange(layer.id, event.target.value, layer.role)
+                    }
+                    className={cn(
+                      COMPACT_INPUT_CLASS,
+                      compactColorNodeIds.has(layer.id) && "pr-10",
+                    )}
+                  />
+                  {compactColorNodeIds.has(layer.id) && (
+                    <span
+                      className="absolute right-2 top-1/2 h-5 w-5 -translate-y-1/2 overflow-hidden rounded-full border border-white/25 shadow-[0_0_0_1px_rgba(0,0,0,0.4)]"
+                      style={{ backgroundColor: currentColor }}
+                    >
+                      <input
+                        aria-label={`${layer.name} color`}
+                        type="color"
+                        value={currentColor}
+                        onChange={(event) =>
+                          handleLayerColorChange(layer.id, event.target.value, layer.role)
+                        }
+                        className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                      />
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          </div>
+          {compactTimingControls.length > 0 && (
+            <SectionHeading>{t("properties.template.timingSection")}</SectionHeading>
+          )}
+          <div className="grid grid-cols-2 gap-2.5">
+          {compactTimingControls.map((control) => {
+            const currentValue = Number(
+              templateControlValues[control.id] ?? (control as any).defaultValue ?? 0,
+            );
+            const constraints = (control as any).constraints ?? {};
+            const unit = typeof constraints.unit === "string" ? constraints.unit : "";
+            return (
+              <div key={control.id} className="min-w-0 space-y-1">
+                <label className="block truncate text-[11px] font-medium text-text-secondary">
+                  {(control as any).label || control.id}
+                </label>
+                <div className="relative">
+                  <input
+                    aria-label={(control as any).label || control.id}
+                    type="number"
+                    value={currentValue}
+                    min={constraints.min}
+                    max={constraints.max}
+                    step={constraints.step}
+                    onChange={(event) =>
+                      onChange({
+                        ...customization,
+                        templateControlValues: {
+                          ...templateControlValues,
+                          [control.id]: Number(event.target.value),
+                        },
+                      })
+                    }
+                    className={cn(
+                      COMPACT_INPUT_CLASS,
+                      "tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none",
+                      unit && "pr-8",
+                    )}
+                  />
+                  {unit && (
+                    <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-text-muted">
+                      {unit}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          </div>
+        </div>
+      )}
+
+      {!useCompactControls && layers.map((layer) => {
         const isExpanded = expandedLayerId === layer.id;
         const iconClass = "w-3.5 h-3.5 shrink-0";
 
@@ -252,11 +462,10 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
                   ? customization.secondaryColor
                   : null) ?? layer.defaultColor);
 
-                const currentFitPolicy =
-                  customization.layerFitPolicies?.[layer.id] ??
-                  layer.defaultFitPolicy;
+        const currentFitPolicy =
+          customization.layerFitPolicies?.[layer.id] ?? layer.defaultFitPolicy;
 
-                return (
+        return (
           <div
             key={layer.id}
             className="border border-border-default/70 rounded-lg overflow-hidden bg-surface-elevated/40"
@@ -268,16 +477,18 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
               className="w-full flex items-center justify-between px-2.5 py-2 cursor-pointer hover:bg-surface-hover/50 transition-colors text-left"
             >
               <div className="flex items-center gap-2 min-w-0">
-                <Type className={cn(iconClass, "text-accent-primary shrink-0")} />
+                <Type
+                  className={cn(iconClass, "text-accent-primary shrink-0")}
+                />
                 <span className="text-xs font-medium text-text-primary capitalize truncate">
                   {layer.name}
                 </span>
               </div>
 
               {isExpanded ? (
-                <ChevronUp className="w-3.5 h-3.5 text-text-muted shrink-0" />
+                <ChevronUpIcon className="w-3.5 h-3.5 text-text-muted shrink-0" />
               ) : (
-                <ChevronDown className="w-3.5 h-3.5 text-text-muted shrink-0" />
+                <ChevronDownIcon className="w-3.5 h-3.5 text-text-muted shrink-0" />
               )}
             </button>
 
@@ -325,10 +536,22 @@ export const TemplateLayerEditor: React.FC<TemplateLayerEditorProps> = ({
                     aria-label={t("properties.template.fitPolicy")}
                     value={currentFitPolicy}
                     options={[
-                      { value: "shrink", label: t("properties.template.fitPolicy.shrink") },
-                      { value: "wrap", label: t("properties.template.fitPolicy.wrap") },
-                      { value: "expand-panel", label: t("properties.template.fitPolicy.expandPanel") },
-                      { value: "clip", label: t("properties.template.fitPolicy.clip") },
+                      {
+                        value: "shrink",
+                        label: t("properties.template.fitPolicy.shrink"),
+                      },
+                      {
+                        value: "wrap",
+                        label: t("properties.template.fitPolicy.wrap"),
+                      },
+                      {
+                        value: "expand-panel",
+                        label: t("properties.template.fitPolicy.expandPanel"),
+                      },
+                      {
+                        value: "clip",
+                        label: t("properties.template.fitPolicy.clip"),
+                      },
                     ]}
                     onChange={(val) =>
                       handleLayerFitPolicyChange(
