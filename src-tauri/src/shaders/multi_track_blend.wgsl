@@ -56,7 +56,7 @@ struct ColorGradeUniforms {
     blacks: f32,             // Hard clip floor
     fade: f32,               // Mix towards mid-gray [0.0, 1.0]
     compare_wipe_px: f32,    // Screen-space X threshold (< 0 disables before/after wipe)
-    _pad_wipe: f32,          // 4-byte alignment padding before vec4<f32>
+    lut_protect_skin_tone: f32, // 0.0 = off, 1.0 = dampen LUT on skin tones (reuses 4-byte align slot)
     channel_mix: vec4<f32>, // RGB weights + enabled flag
     duotone_dark: vec4<f32>, // RGB + enabled flag
     duotone_light: vec4<f32>, // RGB + padding
@@ -83,10 +83,19 @@ struct ColorGradeUniforms {
     // Each vec4: [hue_offset_rad, sat_offset (-1..1), bri_offset (-1..1), center_hue_rad]
     // Layout: hsl_channel_count(u32) + 3×f32 pad = 16 bytes, then 8×vec4 = 128 bytes
     hsl_channel_count: u32,
-    _hsl_pad0: f32,
-    _hsl_pad1: f32,
-    _hsl_pad2: f32,
+    // Geometric clip mask reusing the 12-byte alignment slot (zero size change):
+    // mask_shape: 0=off, 1=rect, 2=circle, 3=split (negative = inverted)
+    mask_shape: f32,
+    mask_size: f32,
+    mask_feather: f32,
     hsl_channels: array<vec4<f32>, 8>,
+    // Color Curves LUT: 16 knots (x = i / 15.0), each vec4 = [R, G, B, Master].
+    curves_enabled: u32,
+    // Skin retouch reusing the 12-byte alignment slot (zero size change).
+    retouch_smooth: f32,
+    retouch_brighten: f32,
+    retouch_warmth: f32,
+    curve_lut: array<vec4<f32>, 16>,
 };
 
 struct LayerUniforms {
@@ -830,8 +839,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     // Per-channel HSL: each channel targets a specific hue range with a
-    // Gaussian luma-distance weight. center_hue defines the hue midpoint;
-    // the adjustment window is ±0.12 radians (~7°) half-width.
+    // circular Gaussian weight. center_hue defines the hue midpoint;
+    // sigma = 0.44 rad (~25°), fading smoothly toward zero by ~65°.
     if (layer.color_grade.hsl_channel_count > 0u) {
         var hsv = rgb_to_hsv(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
         let pixel_hue = hsv.x * 6.2831853; // convert [0..1] to radians
@@ -862,6 +871,34 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         rgb = hsv_to_rgb(hsv);
     }
 
+    // Monotone spline Color Curves (16-knot piecewise linear lookup per channel)
+    if (layer.color_grade.curves_enabled != 0u) {
+        let clamped_rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        // Master curve applied uniformly to R, G, B
+        let mr_pos = clamped_rgb.r * 15.0;
+        let mr_i = min(u32(floor(mr_pos)), 14u);
+        let mr_val = mix(layer.color_grade.curve_lut[mr_i].w, layer.color_grade.curve_lut[mr_i + 1u].w, fract(mr_pos));
+        let mg_pos = clamped_rgb.g * 15.0;
+        let mg_i = min(u32(floor(mg_pos)), 14u);
+        let mg_val = mix(layer.color_grade.curve_lut[mg_i].w, layer.color_grade.curve_lut[mg_i + 1u].w, fract(mg_pos));
+        let mb_pos = clamped_rgb.b * 15.0;
+        let mb_i = min(u32(floor(mb_pos)), 14u);
+        let mb_val = mix(layer.color_grade.curve_lut[mb_i].w, layer.color_grade.curve_lut[mb_i + 1u].w, fract(mb_pos));
+
+        // Individual R, G, B curves
+        let r_pos = clamp(mr_val, 0.0, 1.0) * 15.0;
+        let r_i = min(u32(floor(r_pos)), 14u);
+        let r_out = mix(layer.color_grade.curve_lut[r_i].x, layer.color_grade.curve_lut[r_i + 1u].x, fract(r_pos));
+        let g_pos = clamp(mg_val, 0.0, 1.0) * 15.0;
+        let g_i = min(u32(floor(g_pos)), 14u);
+        let g_out = mix(layer.color_grade.curve_lut[g_i].y, layer.color_grade.curve_lut[g_i + 1u].y, fract(g_pos));
+        let b_pos = clamp(mb_val, 0.0, 1.0) * 15.0;
+        let b_i = min(u32(floor(b_pos)), 14u);
+        let b_out = mix(layer.color_grade.curve_lut[b_i].z, layer.color_grade.curve_lut[b_i + 1u].z, fract(b_pos));
+
+        rgb = clamp(vec3<f32>(r_out, g_out, b_out), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
     // White Balance (Temperature & Tint)
     if (layer.color_grade.temperature != 0.0 || layer.color_grade.tint != 0.0) {
         rgb = apply_white_balance(rgb, layer.color_grade.temperature, layer.color_grade.tint);
@@ -885,8 +922,63 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let lut_coord = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * scale + offset;
         let lut_graded = textureSampleLevel(t_lut_3d, s_lut_3d, lut_coord, 0.0).rgb;
 
-        // Blend graded result by lut_intensity slider
-        rgb = mix(rgb, lut_graded, layer.color_grade.lut_intensity);
+        // Blend graded result by lut_intensity slider, dampening on skin tones
+        // when protectSkinTone is enabled (YCbCr chrominance mask).
+        var lut_weight = layer.color_grade.lut_intensity;
+        if (layer.color_grade.lut_protect_skin_tone > 0.5) {
+            let cb = 0.5 - 0.168736 * rgb.r - 0.331264 * rgb.g + 0.5 * rgb.b;
+            let cr = 0.5 + 0.5 * rgb.r - 0.418688 * rgb.g - 0.081312 * rgb.b;
+            let skin_dist = length(vec2<f32>(cb - 0.415, cr - 0.605));
+            let skin_mask = 1.0 - smoothstep(0.055, 0.135, skin_dist);
+            lut_weight = lut_weight * (1.0 - skin_mask * 0.75);
+        }
+        rgb = mix(rgb, lut_graded, lut_weight);
+    }
+
+    // YCbCr skin-masked Retouch (edge-preserving smooth + brighten + warmth)
+    if (
+        layer.color_grade.retouch_smooth > 0.001 ||
+        layer.color_grade.retouch_brighten > 0.001 ||
+        abs(layer.color_grade.retouch_warmth) > 0.001
+    ) {
+        let cb = 0.5 - 0.168736 * rgb.r - 0.331264 * rgb.g + 0.5 * rgb.b;
+        let cr = 0.5 + 0.5 * rgb.r - 0.418688 * rgb.g - 0.081312 * rgb.b;
+        let skin_dist = length(vec2<f32>(cb - 0.415, cr - 0.605));
+        let skin_mask = 1.0 - smoothstep(0.055, 0.135, skin_dist);
+        if (skin_mask > 0.001) {
+            if (layer.color_grade.retouch_smooth > 0.001) {
+                let dims = vec2<f32>(textureDimensions(t_diffuse));
+                let radius = (1.5 + layer.color_grade.retouch_smooth * 3.5) / max(dims, vec2<f32>(1.0));
+                let base_sample = clamp(textureSampleLevel(t_diffuse, s_diffuse, in.uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+                var accum = base_sample;
+                var weight_sum = 1.0;
+                let offsets = array<vec2<f32>, 8>(
+                    vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 0.0),
+                    vec2<f32>(0.0, 1.0), vec2<f32>(0.0, -1.0),
+                    vec2<f32>(0.707, 0.707), vec2<f32>(-0.707, 0.707),
+                    vec2<f32>(0.707, -0.707), vec2<f32>(-0.707, -0.707)
+                );
+                for (var oi: i32 = 0; oi < 8; oi = oi + 1) {
+                    let s_uv = clamp(in.uv + offsets[oi] * radius, vec2<f32>(0.0), vec2<f32>(1.0));
+                    let s_col = clamp(textureSampleLevel(t_diffuse, s_diffuse, s_uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+                    let diff = length(s_col - base_sample);
+                    // Range weight preserves eyes, lips, and edges while smoothing flat skin
+                    let w = exp(-(diff * diff) / 0.018);
+                    accum = accum + s_col * w;
+                    weight_sum = weight_sum + w;
+                }
+                let smoothed = accum / weight_sum;
+                let delta = smoothed - base_sample;
+                rgb = clamp(rgb + delta * (skin_mask * layer.color_grade.retouch_smooth * 0.85), vec3<f32>(0.0), vec3<f32>(1.0));
+            }
+            if (layer.color_grade.retouch_brighten > 0.001) {
+                rgb = clamp(rgb + vec3<f32>(0.10 * layer.color_grade.retouch_brighten * skin_mask), vec3<f32>(0.0), vec3<f32>(1.0));
+            }
+            if (abs(layer.color_grade.retouch_warmth) > 0.001) {
+                let w = 0.06 * layer.color_grade.retouch_warmth * skin_mask;
+                rgb = clamp(rgb + vec3<f32>(w, w * 0.2, -w), vec3<f32>(0.0), vec3<f32>(1.0));
+            }
+        }
     }
 
     if (layer.color_grade.vignette > 0.0) {
@@ -920,6 +1012,31 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (layer.color_grade.temporal_effects.x > 0.0) {
         let flicker_noise = fract(sin(layer.grain_seed * 12.9898 + 17.0) * 43758.5453);
         alpha_multiplier = 1.0 - flicker_noise * layer.color_grade.temporal_effects.x * 0.5;
+    }
+
+    // Geometric Clip Mask (reuses alignment slot: 0=off, 1=rect, 2=circle, 3=split; negative=inverted)
+    let raw_mask_shape = layer.color_grade.mask_shape;
+    if (abs(raw_mask_shape) > 0.5) {
+        let mask_kind = i32(round(abs(raw_mask_shape)));
+        let mask_invert = raw_mask_shape < 0.0;
+        let mask_size = clamp(layer.color_grade.mask_size, 0.05, 1.0);
+        let mask_feather = max(0.001, clamp(layer.color_grade.mask_feather, 0.0, 0.5));
+        let centered = in.uv - vec2<f32>(0.5);
+        var sdf = 0.0;
+        if (mask_kind == 1) {
+            let half_ext = vec2<f32>(mask_size * 0.5);
+            let q = abs(centered) - half_ext;
+            sdf = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
+        } else if (mask_kind == 2) {
+            sdf = length(centered) - (mask_size * 0.5);
+        } else {
+            sdf = in.uv.x - mask_size;
+        }
+        var mask_alpha = 1.0 - smoothstep(-mask_feather, mask_feather, sdf);
+        if (mask_invert) {
+            mask_alpha = 1.0 - mask_alpha;
+        }
+        alpha_multiplier = alpha_multiplier * clamp(mask_alpha, 0.0, 1.0);
     }
 
     // Bounded animated diagonal screen blend. The evaluated effect time is

@@ -8,12 +8,15 @@ import type {
 } from "../types";
 import type { TextPreset } from "@/store/presetStore";
 import { TextStyleSection } from "../text/sections/TextStyleSection";
+import { TextSubjectTab } from "../text/tabs/TextSubjectTab";
 import { VideoStyleSection } from "../video/sections/VideoStyleSection";
 import { ImageStyleSection } from "../image/sections/ImageStyleSection";
 import { TransformSection } from "../shared/TransformSection";
 import { MotionPresetSection } from "../shared/MotionPresetSection";
 import { MediaAnimationSection } from "@/features/media-animations/MediaAnimationSection";
 import { TextTrackingSection } from "../text/sections/TextTrackingSection";
+import { ShapeInspectorSection } from "../shape/ShapeInspectorSection";
+import { MotionGraphicsLinksSection } from "../shape/MotionGraphicsLinksSection";
 import { TextToSpeechSection } from "../text/sections/TextToSpeechSection";
 import { TextAiAvatarsSection } from "../text/sections/TextAiAvatarsSection";
 import { AudioSection } from "../audio/sections/AudioSection";
@@ -119,6 +122,13 @@ const PropertyPanelBody: React.FC<PropertyPanelBodyProps> = ({
           handleUpdate={handleUpdate}
         />
       )}
+      {/* Phase 4 D1: Shape properties */}
+      {selectedClip.shapeSpec && (
+        <ShapeInspectorSection
+          selectedClip={selectedClip}
+          handleUpdate={handleUpdate}
+        />
+      )}
       {/* Video Tab: Sub-tabs with Basic, Remove BG, Mask, Retouch */}
       {isVideoClip && activePropertyTab === "video" && (
         <VideoStyleSection
@@ -200,6 +210,7 @@ const PropertyPanelBody: React.FC<PropertyPanelBodyProps> = ({
           <VideoAdjustTab
             selectedClip={selectedClip}
             handleUpdate={handleUpdate}
+            handleUpdateMultiple={handleUpdateMultiple}
           />
         )}
       {/* Image Tab: Dedicated ImageStyleSection — mirrors VideoStyleSection for image clips */}
@@ -230,6 +241,7 @@ const PropertyPanelBody: React.FC<PropertyPanelBodyProps> = ({
         <VideoAdjustTab
           selectedClip={selectedClip}
           handleUpdate={handleUpdate}
+          handleUpdateMultiple={handleUpdateMultiple}
         />
       )}
       {/* Legacy: Audio properties (audio clips or video clips without tabs) */}
@@ -266,6 +278,10 @@ const PropertyPanelBody: React.FC<PropertyPanelBodyProps> = ({
           deletePreset={deletePreset}
         />
       )}
+      {/* Subject matte controls (text clip + subject tab) */}
+      {isTextClip && activePropertyTab === "subject" && (
+        <TextSubjectTab textClip={textClip} handleUpdate={handleUpdate} />
+      )}
       {/* Text Animations (text clip + animation tab) */}
       {isTextClip && activePropertyTab === "animation" && (
         <MotionPresetSection
@@ -278,9 +294,13 @@ const PropertyPanelBody: React.FC<PropertyPanelBodyProps> = ({
         />
       )}
       {/* Text Tracking */}
-      {/* {isTextClip && activePropertyTab === "tracking" && (
-        <TextTrackingSection textClip={textClip} />
-      )} */}
+      {isTextClip && activePropertyTab === "tracking" && (
+        <TextTrackingSection
+          textClip={textClip}
+          canvasWidth={canvasWidth}
+          canvasHeight={canvasHeight}
+        />
+      )}
       {/* Text To Speech */}
       {/* {isTextClip && activePropertyTab === "tts" && (
         <TextToSpeechSection textClip={textClip} />
@@ -320,7 +340,10 @@ const PropertyPanelBody: React.FC<PropertyPanelBodyProps> = ({
         />
       )}
       {isAudioClip && activePropertyTab === "voice-changer" && (
-        <AudioVoiceChangerTab />
+        <AudioVoiceChangerTab
+          selectedClip={selectedClip}
+          handleUpdate={handleUpdate}
+        />
       )}
       {isAudioClip && activePropertyTab === "speed" && (
         <SpeedStyleSection
@@ -333,6 +356,13 @@ const PropertyPanelBody: React.FC<PropertyPanelBodyProps> = ({
       {/* Legacy: Color Adjustments (without tabs) */}
       {isVisualClip && !isVideoClip && !isImageClip && (
         <AdjustmentsSection
+          selectedClip={selectedClip}
+          handleUpdate={handleUpdate}
+        />
+      )}
+      {/* Phase 4 D2/D4: Parenting & Track Matte links */}
+      {isVisualClip && (
+        <MotionGraphicsLinksSection
           selectedClip={selectedClip}
           handleUpdate={handleUpdate}
         />

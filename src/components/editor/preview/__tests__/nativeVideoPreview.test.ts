@@ -594,6 +594,7 @@ describe("buildNativeVideoProjectRequest", () => {
       grainIntensity: 0,
       grainSize: 1,
       lutIntensity: 1,
+      lutProtectSkinTone: 0,
       lutSize: 33,
       blurStrength: 0,
       blurRadius: 0,
@@ -1062,6 +1063,80 @@ describe("shouldUseNativeFrameRequest", () => {
     } as unknown as Parameters<typeof shouldUseNativeFrameRequest>[1];
 
     expect(shouldUseNativeFrameRequest(makeScene([image]), request)).toBe(true);
+  });
+
+  it("keeps the base video on native preview with opacity-0 cutout while the mask is warming", () => {
+    const cutout = makeVideoLayer({
+      layerId: "video-1:subject-cutout",
+      effects: [
+        {
+          effectId: "fx-body-cutout-video-1",
+          type: "body_effect" as const,
+          renderer: "body_cutout",
+          parameters: { feather: 4 },
+          intensity: 1,
+          localTime: 0,
+        },
+      ],
+    });
+    const scene = makeScene([makeVideoLayer(), cutout]);
+    const request = buildNativeFrameRequest(
+      scene,
+      "project-1:1",
+      0,
+      30,
+      1920,
+      1080,
+      [],
+    );
+
+    expect(request).not.toBeNull();
+    expect(shouldUseNativeFrameRequest(scene, request, [])).toBe(true);
+    const cutoutLayer = request!.project.videoLayers.find(
+      (l) => l.layerId === "video-1:subject-cutout",
+    );
+    expect(cutoutLayer?.opacity).toBe(0);
+  });
+
+  it("accepts a native cutout request after the matching mask is registered", () => {
+    const cutout = makeVideoLayer({
+      layerId: "video-1:subject-cutout",
+      effects: [
+        {
+          effectId: "fx-body-cutout-video-1",
+          type: "body_effect" as const,
+          renderer: "body_cutout",
+          parameters: { feather: 4 },
+          intensity: 1,
+          localTime: 0,
+        },
+      ],
+    });
+    const scene = makeScene([makeVideoLayer(), cutout]);
+    const maskAsset = {
+      assetId: "video-1:subject-cutout_fx-body-cutout-video-1:frame-0",
+      width: 1920,
+      height: 1080,
+      x: 0,
+      y: 0,
+      rotation: 0,
+      opacity: 1,
+      zIndex: -1_000_000,
+      blendMode: "normal" as const,
+      isMask: true,
+    };
+    const request = buildNativeFrameRequest(
+      scene,
+      "project-1:1",
+      0,
+      30,
+      1920,
+      1080,
+      [maskAsset],
+    );
+
+    expect(request).not.toBeNull();
+    expect(shouldUseNativeFrameRequest(scene, request, [maskAsset])).toBe(true);
   });
 });
 
@@ -1681,6 +1756,197 @@ describe("buildNativeFrameRequest", () => {
       expect(key1).toContain('"frame":0');
       expect(key2).toContain('"frame":15');
     });
+  });
+
+  it("allows colour look pack metadata keys (colorLookId, colorLookIntensity) without native blockers", () => {
+    const scene = makeScene([
+      makeVideoLayer({
+        adjustments: {
+          temperature: 18,
+          tint: 4,
+          contrast: 22,
+          highlights: -15,
+          shadows: 10,
+          blacks: -12,
+          saturation: 6,
+          vignette: 22,
+          colorLookId: "cinematic-warm",
+          colorLookIntensity: 1,
+        } as any,
+      }),
+    ]);
+
+    expect(getNativePreviewBlockers(scene, [])).toEqual([]);
+  });
+
+  it("packs per-channel hslChannels into GPU colorGrade radians and normalized offsets", () => {
+    const scene = makeScene([
+      makeVideoLayer({
+        adjustments: {
+          hslChannels: {
+            red: { hue: 30, saturation: 50, brightness: -20 },
+            green: { hue: 0, saturation: 0, brightness: 0 }, // zero-op skipped
+            blue: { hue: -15, saturation: -40, brightness: 10 },
+          },
+        } as any,
+      }),
+    ]);
+
+    const request = buildNativeFrameRequest(
+      scene,
+      "proj-hsl",
+      0,
+      30,
+      1920,
+      1080,
+      [],
+    );
+    const grade = request?.project.videoLayers[0]?.colorGrade;
+    expect(grade?.hslChannelCount).toBe(2);
+    expect(grade?.hslChannels).toHaveLength(2);
+    // red: center 0° = 0 rad, hue +30° = π/6, sat +0.5, bri -0.2
+    expect(grade?.hslChannels?.[0][0]).toBeCloseTo((30 * Math.PI) / 180, 5);
+    expect(grade?.hslChannels?.[0][1]).toBeCloseTo(0.5, 5);
+    expect(grade?.hslChannels?.[0][2]).toBeCloseTo(-0.2, 5);
+    expect(grade?.hslChannels?.[0][3]).toBeCloseTo(0, 5);
+    // blue: center 210°, hue -15°, sat -0.4, bri +0.1
+    expect(grade?.hslChannels?.[1][0]).toBeCloseTo((-15 * Math.PI) / 180, 5);
+    expect(grade?.hslChannels?.[1][1]).toBeCloseTo(-0.4, 5);
+    expect(grade?.hslChannels?.[1][2]).toBeCloseTo(0.1, 5);
+    expect(grade?.hslChannels?.[1][3]).toBeCloseTo((210 * Math.PI) / 180, 5);
+  });
+
+  it("allows Color Wheel adjustments (wheels) and maps lift/gamma/gain onto GPU uniforms", () => {
+    const scene = makeScene([
+      makeVideoLayer({
+        adjustments: {
+          wheels: {
+            lift: { r: 0.1, g: 0, b: -0.1, y: 0.4 },
+            gamma: { r: 0, g: 0, b: 0, y: 0.2 },
+            gain: { r: -0.1, g: 0, b: 0.1, y: 0.6 },
+          },
+        } as any,
+      }),
+    ]);
+
+    expect(getNativePreviewBlockers(scene, [])).toEqual([]);
+    const req = buildNativeFrameRequest(scene, "proj-wheels", 0, 30, 1920, 1080, []);
+    const grade = req?.project.videoLayers[0]?.colorGrade;
+    expect(grade?.lift).toBeCloseTo(0.1, 4);
+    expect(grade?.shadows).toBeCloseTo(0.2, 4);
+    expect(grade?.exposure).toBeCloseTo(0.1, 4);
+    expect(grade?.highlights).toBeCloseTo(0.3, 4);
+    expect(grade?.whites).toBeCloseTo(0.15, 4);
+  });
+
+  it("packs geometric SDF mask onto GPU colorGrade uniforms with zero blockers", () => {
+    const circleScene = makeScene([
+      makeVideoLayer({
+        mask: { shape: "circle", size: 0.6, feather: 0.1, invert: false },
+      }),
+    ]);
+
+    expect(getNativePreviewBlockers(circleScene, [])).toEqual([]);
+    const circleReq = buildNativeFrameRequest(
+      circleScene,
+      "proj-mask-circle",
+      0,
+      30,
+      1920,
+      1080,
+      [],
+    );
+    const circleGrade = circleReq?.project.videoLayers[0]?.colorGrade;
+    expect(circleGrade?.maskShape).toBe(2);
+    expect(circleGrade?.maskSize).toBeCloseTo(0.6, 5);
+    expect(circleGrade?.maskFeather).toBeCloseTo(0.1, 5);
+
+    const invertedSplitScene = makeScene([
+      makeVideoLayer({
+        mask: { shape: "split", size: 0.01, feather: 0.9, invert: true },
+      }),
+    ]);
+    const invertedReq = buildNativeFrameRequest(
+      invertedSplitScene,
+      "proj-mask-split",
+      0,
+      30,
+      1920,
+      1080,
+      [],
+    );
+    const invertedGrade = invertedReq?.project.videoLayers[0]?.colorGrade;
+    expect(invertedGrade?.maskShape).toBe(-3);
+    expect(invertedGrade?.maskSize).toBeCloseTo(0.05, 5);
+    expect(invertedGrade?.maskFeather).toBeCloseTo(0.5, 5);
+  });
+
+  it("packs non-linear color curves onto GPU colorGrade uniforms with zero blockers", () => {
+    const curvesScene = makeScene([
+      makeVideoLayer({
+        adjustments: {
+          curves: {
+            master: [
+              { x: 0, y: 0 },
+              { x: 0.25, y: 0.18 },
+              { x: 0.75, y: 0.82 },
+              { x: 1, y: 1 },
+            ],
+            red: [
+              { x: 0, y: 0 },
+              { x: 1, y: 1 },
+            ],
+            green: [
+              { x: 0, y: 0 },
+              { x: 1, y: 1 },
+            ],
+            blue: [
+              { x: 0, y: 0 },
+              { x: 1, y: 1 },
+            ],
+          },
+        } as any,
+      }),
+    ]);
+
+    expect(getNativePreviewBlockers(curvesScene, [])).toEqual([]);
+    const req = buildNativeFrameRequest(
+      curvesScene,
+      "proj-curves",
+      0,
+      30,
+      1920,
+      1080,
+      [],
+    );
+    const grade = req?.project.videoLayers[0]?.colorGrade;
+    expect(grade?.curves?.master).toHaveLength(4);
+    expect(grade?.curves?.master[1]).toEqual({ x: 0.25, y: 0.18 });
+  });
+
+  it("packs skin retouch adjustments onto GPU colorGrade uniforms with zero blockers", () => {
+    const retouchScene = makeScene([
+      makeVideoLayer({
+        adjustments: {
+          retouch: { smooth: 0.6, brighten: 0.25, warmth: -0.3 },
+        } as any,
+      }),
+    ]);
+
+    expect(getNativePreviewBlockers(retouchScene, [])).toEqual([]);
+    const req = buildNativeFrameRequest(
+      retouchScene,
+      "proj-retouch",
+      0,
+      30,
+      1920,
+      1080,
+      [],
+    );
+    const grade = req?.project.videoLayers[0]?.colorGrade;
+    expect(grade?.retouchSmooth).toBeCloseTo(0.6, 5);
+    expect(grade?.retouchBrighten).toBeCloseTo(0.25, 5);
+    expect(grade?.retouchWarmth).toBeCloseTo(-0.3, 5);
   });
 });
 

@@ -208,6 +208,11 @@ const NATIVE_COLOR_GRADE_KEYS = new Set([
   "clarity",
   "lut",
   "hslChannels",
+  "colorLookId",
+  "colorLookIntensity",
+  "wheels",
+  "curves",
+  "retouch",
 ]);
 const NATIVE_BODY_EFFECT_RENDERERS = new Set([
   "body_outline",
@@ -283,7 +288,9 @@ function hasNativeDrawingRasterAsset(
   layer: EvaluatedDrawingLayer,
   rasterLayers: NativeRasterLayerSnapshot[],
 ): boolean {
-  if (layer.opacity <= 0 || layer.strokes.length === 0) return true;
+  if (layer.opacity <= 0 || (layer.strokes.length === 0 && !layer.shapeSpec)) {
+    return true;
+  }
   return rasterLayers.some(
     (asset) =>
       !asset.isMask &&
@@ -618,6 +625,7 @@ export function getNativeColorGrade(
   filter: EvaluatedMediaLayer["filter"],
   effects: EvaluatedMediaLayer["effects"],
   mpgStack?: ReadonlyArray<{ type: string; params?: Record<string, unknown> }>,
+  mask?: EvaluatedMediaLayer["mask"],
 ): NativeColorGradeSnapshot | null | undefined {
   const grade = colorGrade as Record<string, unknown> | undefined;
   const activeFilter = filter && filter.intensity > 0.001 ? filter : undefined;
@@ -675,11 +683,13 @@ export function getNativeColorGrade(
   const activeEffects = (effects ?? []).filter(
     (effect) => effect.intensity > 0.001,
   );
+  const hasMask = Boolean(mask && mask.shape !== "none");
   if (
     !hasMeaningfulObject(adjustments) &&
     !hasGradeValues &&
     !activeFilter &&
-    activeEffects.length === 0
+    activeEffects.length === 0 &&
+    !hasMask
   )
     return undefined;
   if (hasLut && !effectiveLutId) return null;
@@ -1553,14 +1563,25 @@ export function getNativeColorGrade(
     return null;
   }
 
+  const wheelMap = (values as Record<string, any> | undefined)?.wheels as
+    | {
+        lift?: { r?: number; g?: number; b?: number; y?: number };
+        gamma?: { r?: number; g?: number; b?: number; y?: number };
+        gain?: { r?: number; g?: number; b?: number; y?: number };
+      }
+    | undefined;
+  const wheelLiftY = typeof wheelMap?.lift?.y === "number" ? wheelMap.lift.y : 0;
+  const wheelGammaY = typeof wheelMap?.gamma?.y === "number" ? wheelMap.gamma.y : 0;
+  const wheelGainY = typeof wheelMap?.gain?.y === "number" ? wheelMap.gain.y : 0;
+
   return {
-    exposure,
+    exposure: exposure + wheelGammaY * 0.5,
     contrast,
     saturation,
     temperature,
     tint,
     brightness,
-    lift,
+    lift: lift + wheelLiftY * 0.25,
     sepia,
     grayscale,
     hueRotate: (hue * Math.PI) / 180,
@@ -1568,9 +1589,9 @@ export function getNativeColorGrade(
     invert,
     grainIntensity,
     grainSize,
-    highlights,
-    shadows,
-    whites,
+    highlights: highlights + wheelGainY * 0.5,
+    shadows: shadows + wheelLiftY * 0.5,
+    whites: whites + wheelGainY * 0.25,
     blacks,
     fade,
     ...(hasLut
@@ -1585,8 +1606,13 @@ export function getNativeColorGrade(
             typeof grade?.lutSize === "number" && Number.isFinite(grade.lutSize)
               ? grade.lutSize
               : 33,
+          lutProtectSkinTone:
+            ((adjustments as Record<string, any> | undefined)?.lut
+              ?.protectSkinTone ?? true)
+              ? 1
+              : 0,
         }
-      : { lutIntensity: 1, lutSize: 33 }),
+      : { lutIntensity: 1, lutSize: 33, lutProtectSkinTone: 0 }),
     blurStrength: blurRadius > 0 ? 1 : 0,
     blurRadius,
     pixelateSize,
@@ -1699,6 +1725,110 @@ export function getNativeColorGrade(
       }
       if (entries.length === 0) return {};
       return { hslChannelCount: entries.length, hslChannels: entries };
+    })(),
+    ...(() => {
+      if (!mask || mask.shape === "none") return {};
+      const shapeCode =
+        mask.shape === "rect"
+          ? 1
+          : mask.shape === "circle"
+            ? 2
+            : mask.shape === "split"
+              ? 3
+              : 0;
+      if (shapeCode === 0) return {};
+      const signedShape = mask.invert ? -shapeCode : shapeCode;
+      const clampedSize = Math.max(
+        0.05,
+        Math.min(1, Number.isFinite(mask.size) ? mask.size : 0.75),
+      );
+      const clampedFeather = Math.max(
+        0,
+        Math.min(0.5, Number.isFinite(mask.feather) ? mask.feather : 0.05),
+      );
+      return {
+        maskShape: signedShape,
+        maskSize: clampedSize,
+        maskFeather: clampedFeather,
+      };
+    })(),
+    ...(() => {
+      const rawCurves = (values as Record<string, unknown> | undefined)?.curves as
+        | {
+            master?: Array<{ x: number; y: number }>;
+            red?: Array<{ x: number; y: number }>;
+            green?: Array<{ x: number; y: number }>;
+            blue?: Array<{ x: number; y: number }>;
+          }
+        | undefined;
+      if (!rawCurves || typeof rawCurves !== "object") return {};
+      const normalizeChannel = (
+        pts: Array<{ x: number; y: number }> | undefined,
+      ): Array<{ x: number; y: number }> => {
+        if (!Array.isArray(pts) || pts.length < 2) {
+          return [
+            { x: 0, y: 0 },
+            { x: 1, y: 1 },
+          ];
+        }
+        return pts
+          .filter(
+            (p) =>
+              p &&
+              typeof p.x === "number" &&
+              typeof p.y === "number" &&
+              Number.isFinite(p.x) &&
+              Number.isFinite(p.y),
+          )
+          .map((p) => ({
+            x: Math.max(0, Math.min(1, p.x)),
+            y: Math.max(0, Math.min(1, p.y)),
+          }))
+          .sort((a, b) => a.x - b.x);
+      };
+      const isLinear = (pts: Array<{ x: number; y: number }>) =>
+        pts.length === 2 &&
+        Math.abs(pts[0].x) < 0.001 &&
+        Math.abs(pts[0].y) < 0.001 &&
+        Math.abs(pts[1].x - 1) < 0.001 &&
+        Math.abs(pts[1].y - 1) < 0.001;
+      const master = normalizeChannel(rawCurves.master);
+      const red = normalizeChannel(rawCurves.red);
+      const green = normalizeChannel(rawCurves.green);
+      const blue = normalizeChannel(rawCurves.blue);
+      if (
+        isLinear(master) &&
+        isLinear(red) &&
+        isLinear(green) &&
+        isLinear(blue)
+      ) {
+        return {};
+      }
+      return { curves: { master, red, green, blue } };
+    })(),
+    ...(() => {
+      const rawRetouch = (values as Record<string, unknown> | undefined)
+        ?.retouch as
+        | { smooth?: number; brighten?: number; warmth?: number }
+        | undefined;
+      if (!rawRetouch || typeof rawRetouch !== "object") return {};
+      const clamp01 = (v: unknown) =>
+        typeof v === "number" && Number.isFinite(v)
+          ? Math.max(0, Math.min(1, v))
+          : 0;
+      const clamp11 = (v: unknown) =>
+        typeof v === "number" && Number.isFinite(v)
+          ? Math.max(-1, Math.min(1, v))
+          : 0;
+      const smooth = clamp01(rawRetouch.smooth);
+      const brighten = clamp01(rawRetouch.brighten);
+      const warmth = clamp11(rawRetouch.warmth);
+      if (smooth === 0 && brighten === 0 && warmth === 0) return {};
+      return {
+        retouchSmooth: smooth,
+        retouchBrighten: brighten,
+        retouchWarmth: warmth,
+      };
     })(),
   };
 }
@@ -1854,6 +1984,7 @@ function isSupportedNativeVideoLayer(
       layer.filter,
       layer.effects,
       mpgStack,
+      layer.mask,
     ) !== null &&
     NATIVE_BLEND_MODES.has(layer.blendMode)
   );
@@ -2159,6 +2290,7 @@ export function buildNativeVideoProjectRequest(
       layer.filter,
       layer.effects,
       scene.activeFilter?.effectStack,
+      layer.mask,
     );
     const bodyEffect = getNativeBodyEffect(layer, rasterLayers);
     const isCutout = layer.layerId.endsWith(":subject-cutout");
@@ -2412,7 +2544,7 @@ export function buildNativeVideoProjectRequest(
       const dimScrim: NativeRasterLayerSnapshot = {
         layerId: "native-backdrop:dim-scrim",
         assetId: "native-backdrop:dim",
-        rgba: new Uint8ClampedArray([0, 0, 0, 255]),
+        rgba: [0, 0, 0, 255],
         width: 1,
         height: 1,
         displayWidth: canvasWidth,
@@ -2607,14 +2739,19 @@ export function getNativePreviewBlockers(
     );
   }
   for (const layer of mediaLayers) {
-    if (
-      (layer.layerId.endsWith(":subject-cutout") ||
-        layer.effects?.some(
-          (fx) => fx.intensity > 0.001 && fx.renderer === "body_cutout",
-        )) &&
-      getNativeBodyEffect(layer, rasterLayers) === null
-    ) {
-      // In-flight cutout mask is non-blocking (base video continues rendering)
+    const requiresSubjectMask =
+      layer.layerId.endsWith(":subject-cutout") ||
+      layer.effects?.some(
+        (fx) => fx.intensity > 0.001 && fx.renderer === "body_cutout",
+      );
+    if (requiresSubjectMask && getNativeBodyEffect(layer, rasterLayers) === null) {
+      // The base video may remain visible while the mask is baking, but the
+      // native compositor must not receive an incomplete cutout graph. A
+      // transparent cutout layer changes the visible composition and can put
+      // text in front of the subject until registration catches up.
+      add(
+        `Body effect on media layer ${layer.layerId} is missing its native segmentation mask.`,
+      );
       continue;
     }
     for (const effect of (layer.effects ?? []).filter(
@@ -2758,6 +2895,7 @@ export function buildNativeFrameRequest(
         layer.filter,
         layer.effects,
         scene.activeFilter?.effectStack,
+        layer.mask,
       );
       const bodyEffect = getNativeBodyEffect(layer, rasterLayers);
       const isCutout = layer.layerId.endsWith(":subject-cutout");
@@ -2915,6 +3053,7 @@ export function createCanvasBaseNativeFrameRequest(
 export function shouldUseNativeFrameRequest(
   scene: EvaluatedScene,
   request: NativeFrameRequest | null,
+  rasterLayers: NativeRasterLayerSnapshot[] = [],
 ): request is NativeFrameRequest {
   if (!request) return false;
   const hasVideoSceneLayer = scene.visualLayers.some(
@@ -2923,6 +3062,24 @@ export function shouldUseNativeFrameRequest(
       layer.mediaType === "video" &&
       !isNativeAnimatedStickerLayer(layer),
   );
-  return !hasVideoSceneLayer || request.project.videoLayers.length > 0;
+  if (!hasVideoSceneLayer) return true;
+  if (request.project.videoLayers.length === 0) return false;
+
+  // A missing `:subject-cutout` mask on a cold frame must never kill the entire
+  // native video graph and force a black webview-canvas fallback.
+  // `buildNativeVideoFrameRequest` already sets `opacity: 0` on the unready
+  // cutout overlay so the underlying video plays cleanly with text temporarily
+  // in front until the first matte frame finishes warming.
+  const hasNonCutoutVideoLayer = request.project.videoLayers.some(
+    (layer) => !(layer.layerId ?? "").endsWith(":subject-cutout"),
+  );
+  if (hasNonCutoutVideoLayer) {
+    return true;
+  }
+
+  const missingSubjectMask = getNativePreviewBlockers(scene, rasterLayers).some(
+    (blocker) => /missing its native segmentation mask/i.test(blocker),
+  );
+  return !missingSubjectMask;
 }
 

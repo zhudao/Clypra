@@ -15,6 +15,7 @@ import type { Clip, Track, MediaAsset, Project, TransitionTimelineItem, Gap, Tim
 import { evaluateTimelineSceneCached } from "@/core/evaluation/evaluator";
 import { buildNativeFrameRequest } from "@/components/editor/preview/nativeVideoPreview";
 import { isTauriRuntime, renderNativeFrame } from "@/lib/platform/tauri";
+import { getActiveSessionOrNull } from "@/core/runtime/ProjectSession";
 
 export interface ProjectThumbnailSourceState {
   tracks: Track[];
@@ -39,11 +40,46 @@ export interface ThumbnailRequestOptions {
 
 /** Minimum interval between thumbnail generations during rapid auto-saves (10 seconds) */
 const AUTO_SAVE_THROTTLE_MS = 10_000;
+/** Maximum time to wait for the first preview frame before generating a background thumbnail. */
+const FIRST_FRAME_WAIT_MAX_MS = 4_000;
+const FIRST_FRAME_POLL_MS = 150;
+
+function waitForFirstFrameOrTimeout(
+  isCancelled: () => boolean,
+  maxWaitMs: number = FIRST_FRAME_WAIT_MAX_MS,
+): Promise<void> {
+  if (
+    isCancelled() ||
+    typeof window === "undefined" ||
+    Boolean((window as { __clypraFirstFramePainted?: boolean }).__clypraFirstFramePainted)
+  ) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    const startedAt = performance.now();
+    const poll = () => {
+      if (isCancelled()) {
+        resolve();
+        return;
+      }
+      const firstFramePainted = Boolean(
+        (window as { __clypraFirstFramePainted?: boolean }).__clypraFirstFramePainted,
+      );
+      if (firstFramePainted || performance.now() - startedAt >= maxWaitMs) {
+        resolve();
+        return;
+      }
+      setTimeout(poll, FIRST_FRAME_POLL_MS);
+    };
+    setTimeout(poll, FIRST_FRAME_POLL_MS);
+  });
+}
 
 class ProjectThumbnailService {
   private lastGeneratedKey: string = "";
   private lastGeneratedAtMs: number = 0;
   private pendingGeneration: Promise<string | undefined> | null = null;
+  private invalidationGeneration = 0;
 
   /**
    * Determine the most representative timestamp for the project poster frame.
@@ -101,6 +137,33 @@ class ProjectThumbnailService {
 
     const frameRate = Math.max(1, Math.round(project.frameRate || 30));
     const frameIndex = Math.max(0, Math.round(targetTime * frameRate));
+    const activeSubjectCutout = scene.visualLayers.some(
+      (layer) =>
+        layer.layerType === "media" &&
+        (layer.effects ?? []).some((effect) => {
+          const renderer = (effect.renderer || effect.effectId)
+            .replace(/^fx-/, "")
+            .replace(/-/g, "_")
+            .toLowerCase();
+          return (
+            effect.intensity > 0.001 &&
+            (renderer === "body_cutout" || renderer === "subject_cutout")
+          );
+        }),
+    );
+    const nativeRasterBridge = getActiveSessionOrNull()?.nativeRasterBridge;
+    if (activeSubjectCutout && !nativeRasterBridge) {
+      // A thumbnail without the authoritative matte is misleading. Never
+      // silently replace the subject cutout with a transparent native layer.
+      return undefined;
+    }
+    const rasterLayers = nativeRasterBridge
+      ? await nativeRasterBridge.rasterize(scene, {
+          frameKey: frameIndex,
+          phase: "export",
+          requireSubjectMattes: activeSubjectCutout,
+        })
+      : [];
     const nativeRequest = buildNativeFrameRequest(
       scene,
       `${project.id}:${epoch}`,
@@ -108,7 +171,7 @@ class ProjectThumbnailService {
       frameRate,
       project.canvasWidth || 1920,
       project.canvasHeight || 1080,
-      [],
+      rasterLayers,
       { mode: "frameStep", quality: "full", applyEffectPacks: false },
     );
     if (!nativeRequest || (
@@ -189,10 +252,22 @@ class ProjectThumbnailService {
 
     this.lastGeneratedKey = revisionKey;
     this.lastGeneratedAtMs = now;
+    const generation = this.invalidationGeneration;
 
-    // Run completely in background without blocking the caller
+    // Run completely in background without blocking the caller.
+    // On Tauri, defer non-forced background thumbnails until the first preview
+    // frame has painted so frame 0 does not contend with a duplicate native render.
+    const shouldWaitForFirstFrame = isTauriRuntime() && !options.force;
     const currentGenerationPromise: Promise<string | undefined> = (async () => {
       try {
+        if (shouldWaitForFirstFrame) {
+          await waitForFirstFrameOrTimeout(
+            () => generation !== this.invalidationGeneration,
+          );
+          if (generation !== this.invalidationGeneration) {
+            return undefined;
+          }
+        }
         const thumbnailDataUrl = await this.generateThumbnail(
           project,
           source,
@@ -200,7 +275,11 @@ class ProjectThumbnailService {
           options.quality ?? 0.85,
         );
 
-        if (thumbnailDataUrl && thumbnailDataUrl !== project.thumbnail) {
+        if (
+          generation === this.invalidationGeneration &&
+          thumbnailDataUrl &&
+          thumbnailDataUrl !== project.thumbnail
+        ) {
           const { useProjectStore } = await import("@/store/projectStore");
           useProjectStore.getState().setProjectThumbnail(thumbnailDataUrl);
         }
@@ -224,6 +303,16 @@ class ProjectThumbnailService {
     this.lastGeneratedKey = "";
     this.lastGeneratedAtMs = 0;
     this.pendingGeneration = null;
+    this.invalidationGeneration += 1;
+  }
+
+  /**
+   * Invalidate in-flight thumbnail work after a successful project save.
+   * The content key is preserved so an unchanged project does not render the
+   * same poster again, while a save that changed the scene gets a fresh request.
+   */
+  invalidateView(): void {
+    this.invalidationGeneration += 1;
   }
 }
 

@@ -85,6 +85,8 @@ export interface ExportAudioClipConfig {
   eqMid?: number;
   eqHigh?: number;
   noiseSuppression?: number;
+  deEsser?: number;
+  voiceChanger?: import("@/types/audio").VoiceChangerPreset;
   volumeKeyframes: AudioKeyframe[];
   channelMode: AudioChannelMode;
   downmix: AudioDownmixMode;
@@ -268,6 +270,8 @@ export function getActiveAudioClips(
           eqMid: audio.effects?.eq?.mid,
           eqHigh: audio.effects?.eq?.high,
           noiseSuppression: audio.effects?.noiseSuppression,
+          deEsser: audio.effects?.deEsser,
+          voiceChanger: audio.effects?.voiceChanger,
           volumeKeyframes: mergedVolumeKeyframes,
           channelMode: audio.channelConfig.mode,
           downmix: audio.channelConfig.downmix,

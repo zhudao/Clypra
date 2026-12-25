@@ -145,6 +145,8 @@ export interface EvaluatedMediaLayer extends BaseVisualLayer {
   readonly adjustments?: import("@clypra-studio/engine").ColorAdjustments;
   /** Native-capable clip color grade and LUT binding. */
   readonly colorGrade?: import("@/types/compositor").ColorGradeUniforms;
+  /** Shared geometric SDF mask applied during GPU compositing. */
+  readonly mask?: import("@/types/motionGraphics").ClipMaskConfig;
 
   /** Dimensions of the original source media file */
   readonly sourceWidth?: number;
@@ -234,6 +236,13 @@ export interface EvaluatedTextLayer extends BaseVisualLayer {
    * 0 = just started exiting, 1 = fully exited.
    */
   readonly motionOutProgress?: number;
+
+  /**
+   * Normalized loop-animation progress [0, 1) at the current eval time.
+   * Defined when a loop preset is active so staggered loop presets can be
+   * evaluated consistently in preview, thumbnails, and export.
+   */
+  readonly motionLoopProgress?: number;
 
   // ─── Text Content ─────────────────────────────────────────────────────────
 
@@ -349,6 +358,9 @@ export interface EvaluatedDrawingLayer extends BaseVisualLayer {
 
   /** Vector strokes stored normalized to the frame [0..1] */
   readonly strokes: readonly import("@/types/drawing").DrawingStroke[];
+
+  /** Phase 4 D1: optional vector shape; rasterized instead of strokes when set. */
+  readonly shapeSpec?: import("@/types/motionGraphics").ShapeSpec;
 }
 
 /**

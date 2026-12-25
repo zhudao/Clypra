@@ -81,6 +81,10 @@ export interface AudioFXConfig {
     high: number;
   };
   noiseSuppression?: number;
+  /** De-esser strength in [0, 1] targeting sibilance around 6.5 kHz. */
+  deEsser?: number;
+  /** Voice changer EQ/filter character preset (parity across preview & export). */
+  voiceChanger?: VoiceChangerPreset;
   compressor?: {
     threshold: number;
     ratio: number;
@@ -114,6 +118,14 @@ export interface LegacyAudioClipFields {
   detachedFromClipId?: string;
   audio?: Partial<ClipAudioProperties>;
 }
+
+export type VoiceChangerPreset =
+  | "none"
+  | "deep"
+  | "chipmunk"
+  | "radio"
+  | "telephone"
+  | "warm";
 
 export function linearGainToDb(value: number): number {
   // Keep the persisted representation JSON-safe. `muted` carries the exact

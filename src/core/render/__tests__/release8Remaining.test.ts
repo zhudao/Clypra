@@ -1,8 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { planSoundHitsForTimeline } from "@/lib/audio/soundHits";
+import {
+  materializeSoundHitClips,
+  planSoundHitsForTimeline,
+} from "@/lib/audio/soundHits";
 import { TextFrameCache, TEXT_PERF_BUDGET } from "../textPerfBudget";
 import {
   resolveTextSubjectLayering,
+  isBehindSubjectEffectivelyActive,
   setTextBehindSubjectEnabled,
 } from "../subjectMatteLayering";
 import { buildWordTimedRuns, WORD_TIMING_PRESETS } from "../wordTimedText";
@@ -23,6 +27,47 @@ describe("Release 8h: Sound hits on text entrances and cuts", () => {
 
     expect(hits[1].anchorClipId).toBe("v2");
     expect(hits[1].startTime).toBeCloseTo(4.88, 2);
+  });
+
+  it("materializes planned hits as ordinary undoable audio clip descriptors", () => {
+    const planned = planSoundHitsForTimeline([
+      { id: "text-1", kind: "text", startTime: 1, duration: 2 },
+    ], { kind: "hit", includeVideoCuts: false });
+
+    const clips = materializeSoundHitClips(
+      planned,
+      { id: "sfx-hit", name: "Impact", path: "/cache/impact.wav", duration: 0.2 },
+      "audio-1",
+    );
+
+    expect(clips).toHaveLength(1);
+    expect(clips[0]).toMatchObject({
+      id: "sfx-hit-text-1",
+      kind: "audio",
+      trackId: "audio-1",
+      mediaId: "sfx-hit",
+      audioPath: "/cache/impact.wav",
+      startTime: 1,
+      duration: 0.2,
+      trimIn: 0,
+      trimOut: 0.2,
+      volume: 0.78,
+    });
+    expect(clips[0].audio?.origin).toBe("standalone");
+  });
+
+  it("rejects an unavailable source instead of creating clips with an empty path", () => {
+    const planned = planSoundHitsForTimeline([
+      { id: "text-1", kind: "text", startTime: 1, duration: 2 },
+    ]);
+
+    expect(
+      materializeSoundHitClips(
+        planned,
+        { id: "missing", name: "Missing", path: "", duration: 1 },
+        "audio-1",
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -59,6 +104,27 @@ describe("Release 8j: Text performance budget & frame cache", () => {
 });
 
 describe("Release 8e: Text behind the subject (feature-flagged)", () => {
+  it("only reports the timeline state as active when the baked matte is ready", () => {
+    expect(
+      isBehindSubjectEffectivelyActive({
+        behindSubject: true,
+        matteArtifact: { status: "missing" },
+      }),
+    ).toBe(false);
+    expect(
+      isBehindSubjectEffectivelyActive({
+        behindSubject: true,
+        matteArtifact: { status: "ready" },
+      }),
+    ).toBe(true);
+    expect(
+      isBehindSubjectEffectivelyActive({
+        behindSubject: false,
+        matteArtifact: { status: "ready" },
+      }),
+    ).toBe(false);
+  });
+
   it("falls back to in-front when flag is disabled or .clymatte is missing", () => {
     setTextBehindSubjectEnabled(false);
     expect(

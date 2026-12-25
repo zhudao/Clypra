@@ -373,6 +373,20 @@ export type ClipRole =
   | "effect"
   | "background"
   | "audio";
+
+/** Persisted identity and geometry for a baked subject matte. */
+export interface PersistedSubjectMatteArtifact {
+  version: number;
+  clipHash: string;
+  modelSignature: string;
+  startUs: number;
+  endUs: number;
+  fpsNum: number;
+  fpsDen: number;
+  width: number;
+  height: number;
+  status: "ready" | "missing" | "stale" | "failed";
+}
 export type {
   SmartOverlayClip,
   SmartOverlayType,
@@ -485,6 +499,13 @@ export interface Clip {
   baseHeight?: number;
   /** When true, places this overlay clip behind foreground segmented subject(s) */
   behindSubject?: boolean;
+  /**
+   * Optional timeline clip that provides the foreground subject matte.
+   * When omitted, evaluation chooses the nearest underlying video/image layer.
+   */
+  subjectMatteSourceClipId?: string;
+  /** Persisted bake identity for the selected subject matte source. */
+  subjectMatteArtifact?: PersistedSubjectMatteArtifact;
   /** Soft edge feathering in pixels for subject cutout (default 4) */
   subjectFeather?: number;
   // Transform constraints
@@ -577,9 +598,20 @@ export interface Clip {
   compoundChildren?: Clip[];
   /** Optional preview image used by the compact parent timeline block. */
   compoundPreview?: string;
+  /** Phase 4 D1: Optional vector shape specification (strictly optional). */
+  shapeSpec?: import("./motionGraphics").ShapeSpec;
+  /** Phase 4 D2: Optional parent clip ID for hierarchical transform inheritance. */
+  parentClipId?: string | null;
+  /** Phase 4 D3: Optional cubic Bezier spatial motion path. */
+  motionPath?: import("./motionGraphics").MotionPathSpec;
+  /** Phase 4 D4: Optional track matte mask sourced from another clip. */
+  trackMatte?: import("./motionGraphics").TrackMatteSpec;
+  /** Shared geometric SDF mask applied during GPU compositing. */
+  mask?: import("./motionGraphics").ClipMaskConfig;
 }
 
 export * from "./motion";
+export * from "./motionGraphics";
 
 export interface StickerSettings {
   speed: number;
@@ -880,6 +912,8 @@ export interface WordTimingConfig {
   pastLineOpacity?: number;
   /** Blur radius in px for older lines in stacked mode (default 2). */
   pastLineBlur?: number;
+  /** When true, swaps scale/blur/stacking motion for a readable color/weight highlight. */
+  reduceMotion?: boolean;
 }
 
 /**

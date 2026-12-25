@@ -631,6 +631,7 @@ fn color_grade_from_snapshot(snapshot: Option<&ColorGradeSnapshot>) -> ColorGrad
         grain_size: grade.grain_size,
         lut_intensity: grade.lut_intensity,
         lut_size: grade.lut_size,
+        lut_protect_skin_tone: grade.lut_protect_skin_tone,
         blur_strength: grade.blur_strength,
         blur_radius: grade.blur_radius,
         pixelate_size: grade.pixelate_size,
@@ -736,12 +737,44 @@ fn color_grade_from_snapshot(snapshot: Option<&ColorGradeSnapshot>) -> ColorGrad
             },
         ],
         hsl_channel_count: grade.hsl_channel_count.min(8),
+        mask_shape: grade.mask_shape,
+        mask_size: grade.mask_size.clamp(0.05, 1.0),
+        mask_feather: grade.mask_feather.clamp(0.0, 0.5),
         hsl_channels: {
             let mut arr = [[0.0_f32; 4]; 8];
             for (i, ch) in grade.hsl_channels.iter().enumerate().take(8) {
                 arr[i] = *ch;
             }
             arr
+        },
+        curves_enabled: if grade.curves.is_some() { 1 } else { 0 },
+        retouch_smooth: grade.retouch_smooth.clamp(0.0, 1.0),
+        retouch_brighten: grade.retouch_brighten.clamp(0.0, 1.0),
+        retouch_warmth: grade.retouch_warmth.clamp(-1.0, 1.0),
+        curve_lut: if let Some(ref curves) = grade.curves {
+            let to_points = |pts: &[crate::native_core::contracts::CurvePointSnapshot]| {
+                pts.iter()
+                    .map(|p| crate::wgpu_compositor::CurvePoint::new(p.x, p.y))
+                    .collect::<Vec<_>>()
+            };
+            let red = to_points(&curves.red);
+            let green = to_points(&curves.green);
+            let blue = to_points(&curves.blue);
+            let master = to_points(&curves.master);
+            std::array::from_fn(|i| {
+                let x = i as f32 / 15.0;
+                [
+                    crate::wgpu_compositor::evaluate_monotone_spline(&red, x),
+                    crate::wgpu_compositor::evaluate_monotone_spline(&green, x),
+                    crate::wgpu_compositor::evaluate_monotone_spline(&blue, x),
+                    crate::wgpu_compositor::evaluate_monotone_spline(&master, x),
+                ]
+            })
+        } else {
+            std::array::from_fn(|i| {
+                let v = i as f32 / 15.0;
+                [v, v, v, v]
+            })
         },
         ..ColorGradeUniforms::default()
     })
@@ -1391,13 +1424,15 @@ pub async fn get_video_scopes(
     request: NativeVideoProjectFrameRequest,
     scope_type: Option<crate::wgpu_compositor::scopes::ScopeType>,
 ) -> Result<crate::wgpu_compositor::scopes::VideoScopePayload, String> {
-    let rgba = render_native_video_project_frame_bytes(app, request.clone()).await?;
-    crate::wgpu_compositor::scopes::compute_video_scopes(
-        &rgba,
-        request.canvas_width,
-        request.canvas_height,
-        scope_type.unwrap_or(crate::wgpu_compositor::scopes::ScopeType::All),
-    )
+    let width = request.canvas_width;
+    let height = request.canvas_height;
+    let scope = scope_type.unwrap_or(crate::wgpu_compositor::scopes::ScopeType::All);
+    let rgba = render_native_video_project_frame_bytes(app, request).await?;
+    tokio::task::spawn_blocking(move || {
+        crate::wgpu_compositor::scopes::compute_video_scopes(&rgba, width, height, scope)
+    })
+    .await
+    .map_err(|e| format!("Video scope computation panicked: {e}"))?
 }
 
 /// Decode, color-convert, and composite real video layers in native Rust/wgpu.
@@ -1550,13 +1585,9 @@ async fn render_native_video_project_frame_bytes_timed(
 
 fn native_preview_render_deadline(request: &NativeVideoProjectFrameRequest) -> std::time::Duration {
     match request.mode.as_deref() {
-        Some("prefetch") | Some("playback-lookahead") => {
-            std::time::Duration::from_millis(300)
-        }
+        Some("prefetch") | Some("playback-lookahead") => std::time::Duration::from_millis(300),
         Some("playback") => std::time::Duration::from_millis(750),
-        Some("scrub") | Some("seek") | Some("frameStep") => {
-            std::time::Duration::from_millis(1500)
-        }
+        Some("scrub") | Some("seek") | Some("frameStep") => std::time::Duration::from_millis(1500),
         _ => std::time::Duration::from_millis(3000),
     }
 }

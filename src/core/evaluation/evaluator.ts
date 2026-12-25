@@ -25,6 +25,11 @@ import type {
   TextClip,
   TransitionTimelineItem,
 } from "@/types";
+import {
+  resolveWorldTransform,
+  type LocalTransform,
+} from "@/features/motion-graphics/parenting";
+import { sampleMotionPath } from "@/features/motion-graphics/motionPath";
 import type {
   EvaluatedScene,
   EvaluatedVisualLayer,
@@ -68,6 +73,8 @@ import {
 } from "./cache";
 import { evaluateProperty, evaluateVisualPropertyKeyframes } from "./animation";
 import { applyLoopMotion } from "@/core/animation";
+import { resolveMotionPhaseDurations } from "@/core/animation/motionPresets";
+import { getTextAnimationPreset } from "@/features/text-animations/animationCatalog";
 import { workerPerfCollector } from "@/core/monitoring/WorkerPerfCollector";
 import { resolveClipSourceTime } from "../timeline/sourceTime";
 import { calculateTextAnimationState } from "@/lib/text/textAnimation";
@@ -81,6 +88,10 @@ import { useEffectsStore } from "@/features/text-effects/store/effectsStore";
 import { expandCompoundClips } from "@/core/timeline/compoundClips";
 import { compareCompositorClips } from "@/core/compositor/ordering";
 import { STARTER_STICKERS } from "@/features/stickers/starterStickers";
+import {
+  isBehindSubjectEffectivelyActive,
+  resolveSubjectMatteSource,
+} from "@/core/render/subjectMatteLayering";
 
 /**
  * Module-level reusable scratch buffers for zero-allocation interval-tree queries.
@@ -537,13 +548,31 @@ export function evaluateTimelineScene(
         kf.color !== undefined
           ? evaluateProperty(kf.color, offset, clip.duration)
           : textClip.color || templateStyle.textColor || "#ffffff";
-      const evalLetterSpacing =
+      const baseLetterSpacing =
         kf.letterSpacing !== undefined
           ? evaluateProperty(kf.letterSpacing, offset, clip.duration)
           : (textClip.letterSpacing ??
             templateStyle.letterSpacing ??
             styleTypography.letterSpacing ??
             0);
+      const evalLetterSpacing =
+        clip.motion?.loopPreset && clip.motion.loopPreset !== "none"
+          ? (applyLoopMotion(
+              clip.motion.loopPreset,
+              offset,
+              {
+                x: evalX,
+                y: evalY,
+                width: evalW,
+                height: evalH,
+                rotation: evalRot,
+                opacity: evalOpacity,
+                letterSpacing: baseLetterSpacing,
+              },
+              clip.motion.loopSpeed,
+              clip.motion.loopIntensity,
+            ).letterSpacing ?? baseLetterSpacing)
+          : baseLetterSpacing;
       const evalLineHeight =
         kf.lineHeight !== undefined
           ? evaluateProperty(kf.lineHeight, offset, clip.duration)
@@ -612,18 +641,36 @@ export function evaluateTimelineScene(
       // into clip-level visualKeyframes. Mirrors the loop-motion pattern above.
       let motionInProgress: number | undefined;
       let motionOutProgress: number | undefined;
-      if (clip.motion?.inPreset && clip.motion.inPreset !== "none") {
-        const inDur = Math.max(0.1, (clip.motion as any).inDuration ?? 0.6);
+      let motionLoopProgress: number | undefined;
+      const resolvedDurations = resolveMotionPhaseDurations(
+        clip.motion,
+        clip.duration,
+      );
+      if (resolvedDurations.hasIn) {
         // offset = time elapsed since clip start
-        if (offset < inDur) {
-          motionInProgress = Math.max(0, Math.min(1, offset / inDur));
+        if (offset < resolvedDurations.inDuration) {
+          motionInProgress = Math.max(
+            0,
+            Math.min(1, offset / resolvedDurations.inDuration),
+          );
         }
       }
-      if (clip.motion?.outPreset && clip.motion.outPreset !== "none") {
-        const outDur = Math.max(0.1, (clip.motion as any).outDuration ?? 0.6);
+      if (resolvedDurations.hasOut) {
         const timeFromEnd = clip.duration - offset;
-        if (timeFromEnd < outDur) {
-          motionOutProgress = Math.max(0, Math.min(1, 1 - timeFromEnd / outDur));
+        if (timeFromEnd < resolvedDurations.outDuration) {
+          motionOutProgress = Math.max(
+            0,
+            Math.min(1, 1 - timeFromEnd / resolvedDurations.outDuration),
+          );
+        }
+      }
+      if (clip.motion?.loopPreset && clip.motion.loopPreset !== "none") {
+        const loopPreset = getTextAnimationPreset(clip.motion.loopPreset);
+        if (loopPreset?.phase === "loop") {
+          const period =
+            Math.max(0.1, loopPreset.defaultDuration ?? 1.2) /
+            Math.max(0.1, clip.motion.loopSpeed ?? 1);
+          motionLoopProgress = ((offset % period) + period) % period / period;
         }
       }
 
@@ -769,6 +816,7 @@ export function evaluateTimelineScene(
         ...(clip.motion ? { motion: clip.motion } : {}),
         ...(motionInProgress !== undefined ? { motionInProgress } : {}),
         ...(motionOutProgress !== undefined ? { motionOutProgress } : {}),
+        ...(motionLoopProgress !== undefined ? { motionLoopProgress } : {}),
       };
 
       visualLayers.push(textLayer);
@@ -795,6 +843,7 @@ export function evaluateTimelineScene(
         blendMode: "normal",
         inTransition: false,
         strokes: clip.drawingStrokes ?? [],
+        ...(clip.shapeSpec ? { shapeSpec: clip.shapeSpec } : {}),
       };
       visualLayers.push(drawingLayer);
       continue;
@@ -909,6 +958,7 @@ export function evaluateTimelineScene(
       conform: (clip as any).conform,
       adjustments: clip.adjustments,
       colorGrade: clip.colorGrade,
+      ...(clip.mask ? { mask: clip.mask } : {}),
       layout: (clip as any).layout,
       crop: (clip as any).layout?.crop ?? (clip as any).crop,
       x: evalX,
@@ -985,7 +1035,10 @@ export function evaluateTimelineScene(
 
   // ─── 3.1 Synthesize Foreground Subject Cutouts for "Behind Subject" Overlays ───
   const behindSubjectClips = sortedClips.filter((c) =>
-    Boolean((c as any).behindSubject),
+    isBehindSubjectEffectivelyActive({
+      behindSubject: Boolean((c as any).behindSubject),
+      matteArtifact: (c as any).subjectMatteArtifact,
+    }),
   );
   if (behindSubjectClips.length > 0) {
     const synthesizedCutouts: EvaluatedMediaLayer[] = [];
@@ -1006,33 +1059,38 @@ export function evaluateTimelineScene(
             ? (behindClip as any).subjectFeather
             : 4;
 
-        const underlyingMedia = mediaLayers.filter(
-          (media) => media.zIndex < overlayLayer.zIndex,
-        );
-        for (const media of underlyingMedia) {
-          const cutoutLayerId = `${media.layerId}:subject-cutout`;
-          if (synthesizedCutouts.some((s) => s.layerId === cutoutLayerId))
-            continue;
+        const sourceResolution = resolveSubjectMatteSource({
+          explicitSourceClipId: (behindClip as any).subjectMatteSourceClipId,
+          overlayZIndex: overlayLayer.zIndex,
+          mediaLayers,
+        });
+        const media = sourceResolution.source;
+        if (!media) continue;
 
-          synthesizedCutouts.push({
-            ...media,
-            layerId: cutoutLayerId,
-            zIndex: overlayLayer.zIndex + 0.5,
-            effects: [
-              ...(media.effects ?? []),
-              {
-                effectId: `fx-body-cutout-${media.layerId}`,
-                type: "body_effect" as const,
-                renderer: "body_cutout",
-                parameters: {
-                  feather,
-                },
-                intensity: 1.0,
-                localTime: media.sourceTime,
+        const cutoutLayerId = `${media.layerId}:subject-cutout`;
+        if (synthesizedCutouts.some((s) => s.layerId === cutoutLayerId))
+          continue;
+
+        synthesizedCutouts.push({
+          ...media,
+          layerId: cutoutLayerId,
+          zIndex: overlayLayer.zIndex + 0.5,
+          effects: [
+            ...(media.effects ?? []),
+            {
+              effectId: `fx-body-cutout-${media.layerId}`,
+              type: "body_effect" as const,
+              renderer: "body_cutout",
+              parameters: {
+                feather,
+                matteSourceClipId: (behindClip as any).subjectMatteSourceClipId || media.clipId,
+                matteArtifact: (behindClip as any).subjectMatteArtifact,
               },
-            ],
-          });
-        }
+              intensity: 1.0,
+              localTime: media.sourceTime,
+            },
+          ],
+        });
       }
     }
 
@@ -1047,6 +1105,68 @@ export function evaluateTimelineScene(
           zIndex: idx,
         });
       }
+    }
+  }
+
+  // Phase 4 D3: Cubic Bezier spatial motion paths (runs before D2 parenting).
+  let motionPathMap: Map<string, (typeof clips)[number]> | null = null;
+  for (let cIdx = 0; cIdx < clips.length; cIdx++) {
+    const clip = clips[cIdx];
+    if (clip.motionPath?.segments?.length) {
+      if (!motionPathMap) motionPathMap = new Map();
+      motionPathMap.set(clip.id, clip);
+    }
+  }
+  if (motionPathMap) {
+    for (let lIdx = 0; lIdx < visualLayers.length; lIdx++) {
+      const layer = visualLayers[lIdx];
+      const srcClip = motionPathMap.get(layer.clipId);
+      if (!srcClip?.motionPath) continue;
+      const sample = sampleMotionPath(srcClip.motionPath, time - srcClip.startTime);
+      if (!sample) continue;
+      visualLayers[lIdx] = {
+        ...layer,
+        x: sample.x,
+        y: sample.y,
+        ...(srcClip.motionPath.orientToPath
+          ? { rotation: layer.rotation + sample.angleDeg }
+          : {}),
+      };
+    }
+  }
+
+  // Phase 4 D2: Hierarchical transform parenting post-pass (zero cost when unused).
+  const parentById = new Map<string, string | null | undefined>();
+  for (let cIdx = 0; cIdx < clips.length; cIdx++) {
+    const clip = clips[cIdx];
+    if (clip.parentClipId) {
+      parentById.set(clip.id, clip.parentClipId);
+    }
+  }
+  if (parentById.size > 0) {
+    const localById = new Map<string, LocalTransform>();
+    for (let lIdx = 0; lIdx < visualLayers.length; lIdx++) {
+      const layer = visualLayers[lIdx];
+      localById.set(layer.clipId, {
+        x: layer.x,
+        y: layer.y,
+        width: layer.width,
+        height: layer.height,
+        rotation: layer.rotation,
+        opacity: layer.opacity,
+      });
+    }
+    for (let lIdx = 0; lIdx < visualLayers.length; lIdx++) {
+      const layer = visualLayers[lIdx];
+      if (!parentById.has(layer.clipId)) continue;
+      const world = resolveWorldTransform(layer.clipId, localById, parentById);
+      visualLayers[lIdx] = {
+        ...layer,
+        x: world.x,
+        y: world.y,
+        rotation: world.rotation,
+        opacity: world.opacity,
+      };
     }
   }
 

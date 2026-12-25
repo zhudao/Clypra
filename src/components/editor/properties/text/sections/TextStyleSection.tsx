@@ -37,9 +37,10 @@ import { getBundledNativeFontIds } from "@/core/fonts/nativeFontRegistry";
 
 import { CAPTION_STYLE_KEYS } from "../../data/textStyleData";
 import { TextBasicTab } from "../tabs/TextBasicTab";
-import { TextCinematicTab } from "../tabs/TextCinematicTab";
 import { TextBubbleTab } from "../tabs/TextBubbleTab";
+import { TextAdvancedControls } from "./TextAdvancedControls";
 import { TextTemplateOverlay } from "./TextTemplateOverlay";
+import { TextFinishingSection } from "./TextFinishingSection";
 
 // Re-export shared font utilities so existing imports from this path keep
 // working (TemplateLayerEditor, any external consumers).
@@ -142,7 +143,7 @@ export const TextStyleSection: React.FC<TextStyleSectionProps> = ({
   deletePreset,
 }) => {
   const { t } = useI18n();
-  const [textSubTab, setTextSubTab] = useState<"basic" | "cinematic" | "bubble">("basic");
+  const [textSubTab, setTextSubTab] = useState<"basic" | "bubble">("basic");
   const [applyToAll, setApplyToAll] = useState(false);
 
   // Collapsible section state for the basic tab
@@ -337,8 +338,8 @@ export const TextStyleSection: React.FC<TextStyleSectionProps> = ({
       {mode !== "template" && (
         <div className="bg-surface-panel pt-2 sticky top-0 z-10 space-y-1.5">
           <div className="bg-surface-elevated p-0.5 rounded-md flex gap-1 border border-border-default">
-            {(["basic", "cinematic", "bubble"] as const).map((tab) => {
-              const isLocked = tab === "bubble";
+            {(["basic", "bubble"] as const).map((tab) => {
+              const isLocked = false;
               return (
                 <button
                   key={tab}
@@ -354,11 +355,7 @@ export const TextStyleSection: React.FC<TextStyleSectionProps> = ({
                         : "text-text-secondary hover:text-text-primary hover:bg-surface-hover cursor-pointer"
                   }`}
                 >
-                  {tab === "basic"
-                    ? t("properties.text.basicTab")
-                    : tab === "cinematic"
-                      ? "Cinematic"
-                      : t("properties.text.bubbleTab")}
+                  {tab === "basic" ? t("properties.text.basicTab") : t("properties.text.bubbleTab")}
                   {isLocked && (
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
@@ -397,37 +394,41 @@ export const TextStyleSection: React.FC<TextStyleSectionProps> = ({
 
       {/* Basic tab */}
       {textSubTab === "basic" && mode !== "template" && (
-        <TextBasicTab
-          textClip={textClip}
-          newPresetName={newPresetName}
-          currentWeight={currentWeight}
-          effectiveFontStyle={effectiveFontStyle}
-          effectiveLetterSpacing={effectiveLetterSpacing}
-          effectiveLineHeight={effectiveLineHeight}
-          applyToAll={applyToAll}
-          setApplyToAll={setApplyToAll}
-          alignExpanded={alignExpanded}
-          setAlignExpanded={setAlignExpanded}
-          strokeExpanded={strokeExpanded}
-          setStrokeExpanded={setStrokeExpanded}
-          shadowExpanded={shadowExpanded}
-          setShadowExpanded={setShadowExpanded}
-          backgroundExpanded={backgroundExpanded}
-          setBackgroundExpanded={setBackgroundExpanded}
-          handleUpdate={handleUpdate}
-          handleCustomStyleUpdate={handleCustomStyleUpdate}
-          handleUpdateMultiple={handleUpdateMultiple}
-          savePreset={savePreset}
-        />
-      )}
-
-      {/* Cinematic tab (Release 8: Focus & Backdrop, Word Emphasis, Word Timing) */}
-      {textSubTab === "cinematic" && mode !== "template" && (
-        <TextCinematicTab
-          textClip={textClip}
-          handleUpdate={handleUpdate}
-          handleUpdateMultiple={handleUpdateMultiple}
-        />
+        <>
+          <TextBasicTab
+            textClip={textClip}
+            newPresetName={newPresetName}
+            currentWeight={currentWeight}
+            effectiveFontStyle={effectiveFontStyle}
+            effectiveLetterSpacing={effectiveLetterSpacing}
+            effectiveLineHeight={effectiveLineHeight}
+            applyToAll={applyToAll}
+            setApplyToAll={setApplyToAll}
+            alignExpanded={alignExpanded}
+            setAlignExpanded={setAlignExpanded}
+            strokeExpanded={strokeExpanded}
+            setStrokeExpanded={setStrokeExpanded}
+            shadowExpanded={shadowExpanded}
+            setShadowExpanded={setShadowExpanded}
+            backgroundExpanded={backgroundExpanded}
+            setBackgroundExpanded={setBackgroundExpanded}
+            handleUpdate={handleUpdate}
+            handleCustomStyleUpdate={handleCustomStyleUpdate}
+            handleUpdateMultiple={handleUpdateMultiple}
+            savePreset={savePreset}
+          />
+          <div className="border-t border-border-default my-2" />
+          <TextAdvancedControls
+            textClip={textClip}
+            handleUpdate={handleUpdate}
+            handleUpdateMultiple={handleUpdateMultiple}
+          />
+          <div className="border-t border-border-default my-2" />
+          <TextFinishingSection
+            textClip={textClip}
+            handleUpdate={handleUpdate}
+          />
+        </>
       )}
 
       {/* Bubble tab */}

@@ -291,6 +291,14 @@ pub struct ColorGradeSnapshot {
     #[serde(default = "default_color_grade_lut_size")]
     pub lut_size: f32,
     #[serde(default)]
+    pub lut_protect_skin_tone: f32,
+    #[serde(default)]
+    pub mask_shape: f32,
+    #[serde(default = "default_color_grade_mask_size")]
+    pub mask_size: f32,
+    #[serde(default = "default_color_grade_mask_feather")]
+    pub mask_feather: f32,
+    #[serde(default)]
     pub blur_strength: f32,
     #[serde(default)]
     pub blur_radius: f32,
@@ -449,6 +457,37 @@ pub struct ColorGradeSnapshot {
     /// Each entry: [hue_offset_rad, sat_offset, bri_offset, center_hue_rad]
     #[serde(default)]
     pub hsl_channels: Vec<[f32; 4]>,
+    /// Optional monotone cubic Hermite color curves (Master, Red, Green, Blue).
+    #[serde(default)]
+    pub curves: Option<ColorCurvesSnapshot>,
+    /// Skin retouch smoothing [0.0..=1.0].
+    #[serde(default)]
+    pub retouch_smooth: f32,
+    /// Skin retouch brightening [0.0..=1.0].
+    #[serde(default)]
+    pub retouch_brighten: f32,
+    /// Skin retouch warmth [-1.0..=1.0].
+    #[serde(default)]
+    pub retouch_warmth: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CurvePointSnapshot {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorCurvesSnapshot {
+    #[serde(default)]
+    pub master: Vec<CurvePointSnapshot>,
+    #[serde(default)]
+    pub red: Vec<CurvePointSnapshot>,
+    #[serde(default)]
+    pub green: Vec<CurvePointSnapshot>,
+    #[serde(default)]
+    pub blue: Vec<CurvePointSnapshot>,
 }
 
 fn default_color_grade_multiplier() -> f32 {
@@ -462,6 +501,12 @@ fn default_color_grade_lut_intensity() -> f32 {
 }
 fn default_color_grade_lut_size() -> f32 {
     33.0
+}
+fn default_color_grade_mask_size() -> f32 {
+    0.75
+}
+fn default_color_grade_mask_feather() -> f32 {
+    0.05
 }
 fn default_vibrance_protected_hue_r() -> f32 {
     0.91

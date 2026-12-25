@@ -23,6 +23,29 @@ vi.mock("@/i18n", () => ({
         "properties.subtabs.removeBg": "Remove BG",
         "properties.subtabs.mask": "Mask",
         "properties.subtabs.retouch": "Retouch",
+        "properties.mask.shape": "Mask shape",
+        "properties.mask.none": "None",
+        "properties.mask.rect": "Rect",
+        "properties.mask.circle": "Circle",
+        "properties.mask.split": "Split",
+        "properties.mask.size": "Size",
+        "properties.mask.feather": "Feather",
+        "properties.mask.invert": "Invert",
+        "properties.mask.reset": "Reset",
+        "properties.curves.master": "RGB",
+        "properties.curves.red": "R",
+        "properties.curves.green": "G",
+        "properties.curves.blue": "B",
+        "properties.curves.presetSCurve": "S-Curve",
+        "properties.curves.presetMatte": "Matte Lift",
+        "properties.curves.reset": "Reset",
+        "properties.curves.hint": "Click to add a point, drag to shape, double-click a point to remove.",
+        "properties.retouch.title": "Skin Retouch",
+        "properties.retouch.smooth": "Smooth",
+        "properties.retouch.brighten": "Brighten",
+        "properties.retouch.warmth": "Warmth",
+        "properties.retouch.reset": "Reset",
+        "properties.retouch.hint": "Applies edge-preserving smoothing and tone balance to detected skin tones.",
         "properties.subtabs.hsl": "HSL",
         "properties.subtabs.curves": "Curves",
         "properties.subtabs.colorWheel": "Color wheel",
@@ -103,7 +126,7 @@ describe("Properties Panel: Locked Tabs Integrity & Invariant Suite", () => {
     paddingY: 16,
   };
 
-  it("SCN-LOCK-VID-01: VideoStyleSection unlocks Remove BG while keeping Mask and Retouch locked", () => {
+  it("SCN-LOCK-VID-01: VideoStyleSection unlocks Remove BG, Mask, and Retouch", () => {
     render(
       <VideoStyleSection
         selectedClip={dummyVideoClip}
@@ -127,17 +150,19 @@ describe("Properties Panel: Locked Tabs Integrity & Invariant Suite", () => {
     expect(maskTab).toBeInTheDocument();
     expect(retouchTab).toBeInTheDocument();
 
-    // Basic and Remove BG are unlocked; Mask and Retouch remain locked
+    // Basic, Remove BG, Mask, and Retouch are all unlocked
     expect(basicTab).not.toBeDisabled();
     expect(removeBgTab).not.toBeDisabled();
-    expect(maskTab).toBeDisabled();
-    expect(maskTab).toHaveAttribute("title", "Coming soon");
-    expect(retouchTab).toBeDisabled();
-    expect(retouchTab).toHaveAttribute("title", "Coming soon");
+    expect(maskTab).not.toBeDisabled();
+    expect(retouchTab).not.toBeDisabled();
 
-    // Clicking locked Mask tab does NOT switch away from Basic
+    // Clicking unlocked Mask tab displays mask shape controls
     fireEvent.click(maskTab);
-    expect(screen.getByText("Transform")).toBeInTheDocument();
+    expect(screen.getByText("Mask shape")).toBeInTheDocument();
+
+    // Clicking unlocked Retouch tab displays skin retouch controls
+    fireEvent.click(retouchTab);
+    expect(screen.getByText("Skin Retouch")).toBeInTheDocument();
 
     // Clicking unlocked Remove BG tab renders Auto Removal + Chroma Key controls
     fireEvent.click(removeBgTab);
@@ -145,7 +170,7 @@ describe("Properties Panel: Locked Tabs Integrity & Invariant Suite", () => {
     expect(screen.getByLabelText(/properties\.removeBg\.autoTitle|Auto Removal/i)).toBeInTheDocument();
   });
 
-  it("SCN-LOCK-VID-02: VideoAdjustTab keeps Curves, Color wheel, Mask locked while HSL is unlocked", () => {
+  it("SCN-LOCK-VID-02: VideoAdjustTab unlocks HSL, Curves, Color wheel, and Mask", () => {
     render(
       <VideoAdjustTab
         selectedClip={dummyVideoClip}
@@ -165,26 +190,24 @@ describe("Properties Panel: Locked Tabs Integrity & Invariant Suite", () => {
     expect(colorWheelTab).toBeInTheDocument();
     expect(maskTab).toBeInTheDocument();
 
-    // Basic & HSL are unlocked
+    // Basic, HSL, and Color wheel are unlocked
     expect(basicTab).not.toBeDisabled();
     expect(hslTab).not.toBeDisabled();
+    expect(colorWheelTab).not.toBeDisabled();
 
-    // Curves, Color wheel, Mask are locked
-    expect(curvesTab).toBeDisabled();
-    expect(curvesTab).toHaveAttribute("title", "Coming soon");
-    expect(colorWheelTab).toBeDisabled();
-    expect(colorWheelTab).toHaveAttribute("title", "Coming soon");
-    expect(maskTab).toBeDisabled();
-    expect(maskTab).toHaveAttribute("title", "Coming soon");
+    // Curves, Color wheel, HSL, and Mask are all unlocked
+    expect(curvesTab).not.toBeDisabled();
+    expect(maskTab).not.toBeDisabled();
 
     // Clicking HSL successfully switches
     fireEvent.click(hslTab);
-    // Clicking locked Curves does NOT switch to curves
+    // Clicking unlocked Curves displays the interactive spline editor
     fireEvent.click(curvesTab);
     expect(screen.queryByText("Curves feature coming soon")).not.toBeInTheDocument();
+    expect(screen.getByText("S-Curve")).toBeInTheDocument();
   });
 
-  it("SCN-LOCK-SPD-01: SpeedSection retains Velocity effects as locked tab while Curve is unlocked", () => {
+  it("SCN-LOCK-SPD-01: SpeedSection unlocks both Curve and Velocity effects tabs", () => {
     render(
       <SpeedStyleSection
         selectedClip={dummyVideoClip}
@@ -202,16 +225,13 @@ describe("Properties Panel: Locked Tabs Integrity & Invariant Suite", () => {
 
     expect(standardTab).not.toBeDisabled();
     expect(curveTab).not.toBeDisabled();
-    expect(velocityTab).toBeDisabled();
-    expect(velocityTab).toHaveAttribute("title", "Coming soon");
+    expect(velocityTab).not.toBeDisabled();
 
-    // Clicking locked Velocity tab does NOT leave Standard controls
     fireEvent.click(velocityTab);
-    // Standard speed controls stay visible
-    expect(screen.getByText("Speed")).toBeInTheDocument();
+    expect(screen.getByTestId("velocity-presets-panel")).toBeInTheDocument();
   });
 
-  it("SCN-LOCK-AUD-01: AudioStyleSection retains Voice changer locked", () => {
+  it("SCN-LOCK-AUD-01: AudioStyleSection unlocks Voice changer tab", () => {
     render(
       <AudioStyleSection
         selectedClip={dummyVideoClip}
@@ -226,14 +246,13 @@ describe("Properties Panel: Locked Tabs Integrity & Invariant Suite", () => {
     expect(voiceChangerTab).toBeInTheDocument();
 
     expect(basicTab).not.toBeDisabled();
-    expect(voiceChangerTab).toBeDisabled();
-    expect(voiceChangerTab).toHaveAttribute("title", "Coming soon");
+    expect(voiceChangerTab).not.toBeDisabled();
 
     fireEvent.click(voiceChangerTab);
-    expect(screen.getByText("Volume")).toBeInTheDocument();
+    expect(screen.getByTestId("voice-changer-panel")).toBeInTheDocument();
   });
 
-  it("SCN-LOCK-TXT-01: TextStyleSection retains Bubble locked and prevents switching", () => {
+  it("SCN-LOCK-TXT-01: TextStyleSection unlocks Bubble tab and allows switching", () => {
     render(
       <TextStyleSection
         textClip={dummyTextClip}
@@ -257,11 +276,10 @@ describe("Properties Panel: Locked Tabs Integrity & Invariant Suite", () => {
     expect(bubbleTab).toBeInTheDocument();
 
     expect(basicTab).not.toBeDisabled();
-    expect(bubbleTab).toBeDisabled();
-    expect(bubbleTab).toHaveAttribute("title", "Coming soon");
+    expect(bubbleTab).not.toBeDisabled();
+    expect(bubbleTab).not.toHaveAttribute("title", "Coming soon");
 
     fireEvent.click(bubbleTab);
-    // Textarea content remains visible
-    expect(screen.getByRole("textbox", { name: /Plain text content/i })).toBeInTheDocument();
+    expect(bubbleTab.className).toContain("bg-accent-primary");
   });
 });

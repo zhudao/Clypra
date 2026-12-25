@@ -902,6 +902,7 @@ export interface NativeColorGradeSnapshot {
   lutId?: string;
   lutIntensity: number;
   lutSize: number;
+  lutProtectSkinTone?: number;
   blurStrength: number;
   blurRadius: number;
   pixelateSize: number;
@@ -979,6 +980,25 @@ export interface NativeColorGradeSnapshot {
   hslChannelCount?: number;
   /** Each entry: [hue_offset_rad, sat_offset (−1..1), bri_offset (−1..1), center_hue_rad]. Up to 8. */
   hslChannels?: Array<[number, number, number, number]>;
+  /** Geometric SDF mask shape: 0 = off, 1 = rect, 2 = circle, 3 = split (negative = inverted). */
+  maskShape?: number;
+  /** Normalized mask extent [0.05..1.0]. */
+  maskSize?: number;
+  /** Normalized mask feather [0.0..0.5]. */
+  maskFeather?: number;
+  /** Optional monotone cubic Hermite color curves (Master, Red, Green, Blue). */
+  curves?: {
+    master: Array<{ x: number; y: number }>;
+    red: Array<{ x: number; y: number }>;
+    green: Array<{ x: number; y: number }>;
+    blue: Array<{ x: number; y: number }>;
+  };
+  /** Skin retouch smoothing [0.0..=1.0]. */
+  retouchSmooth?: number;
+  /** Skin retouch brightening [0.0..=1.0]. */
+  retouchBrighten?: number;
+  /** Skin retouch warmth [-1.0..=1.0]. */
+  retouchWarmth?: number;
 }
 
 export interface NativeRasterLayerSnapshot {

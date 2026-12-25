@@ -1,17 +1,24 @@
 import React from "react";
+import { computeSafeMarginBounds } from "@/lib/text/readablePlacement";
+import {
+  computePlatformSafeRect,
+  type SocialPlatformPreset,
+} from "@/features/social-shorts/platformPresets";
 
 interface SafeOverlayProps {
   visible: boolean;
   displayWidth: number;
   displayHeight: number;
-  displayOffset: { x: number; y: number };
+  displayOffset?: { x: number; y: number };
+  /** Optional social delivery target to overlay platform UI safe-zone insets. */
+  platformPreset?: SocialPlatformPreset | null;
 }
 
 export const SafeOverlay: React.FC<SafeOverlayProps> = ({
   visible,
   displayWidth,
   displayHeight,
-  displayOffset,
+  platformPreset,
 }) => {
   if (!visible) return null;
 
@@ -21,11 +28,24 @@ export const SafeOverlay: React.FC<SafeOverlayProps> = ({
   const actionX = (displayWidth - actionWidth) / 2;
   const actionY = (displayHeight - actionHeight) / 2;
 
-  // 80% Title Safe dimensions
-  const titleWidth = displayWidth * 0.8;
-  const titleHeight = displayHeight * 0.8;
-  const titleX = (displayWidth - titleWidth) / 2;
-  const titleY = (displayHeight - titleHeight) / 2;
+  // Authoritative title-safe bounds shared with Readable Placement clamping
+  const titleSafe = computeSafeMarginBounds(displayWidth, displayHeight);
+
+  // Optional platform UI safe-zone (scaled from preset reference dimensions)
+  const platformSafe = platformPreset
+    ? (() => {
+        const rect = computePlatformSafeRect(platformPreset);
+        const sx = displayWidth / Math.max(1, platformPreset.width);
+        const sy = displayHeight / Math.max(1, platformPreset.height);
+        return {
+          x: rect.x * sx,
+          y: rect.y * sy,
+          width: rect.width * sx,
+          height: rect.height * sy,
+          label: platformPreset.name,
+        };
+      })()
+    : null;
 
   return (
     <div
@@ -50,34 +70,52 @@ export const SafeOverlay: React.FC<SafeOverlayProps> = ({
         </span>
       </div>
 
-      {/* 80% Title Safe Boundary */}
+      {/* Authoritative Safe Margin Boundary */}
       <div
-        className="absolute border border-dashed border-indigo-400/40 rounded-sm"
+        className="absolute border border-dashed border-indigo-400/50 rounded-sm"
         style={{
-          left: titleX,
-          top: titleY,
-          width: titleWidth,
-          height: titleHeight,
+          left: titleSafe.x,
+          top: titleSafe.y,
+          width: titleSafe.width,
+          height: titleSafe.height,
         }}
       >
-        <span className="absolute -top-4 left-1 text-[8px] font-bold font-mono text-indigo-400/50 uppercase tracking-wider select-none">
-          Title Safe (80%)
+        <span className="absolute -top-4 left-1 text-[8px] font-bold font-mono text-indigo-400/60 uppercase tracking-wider select-none">
+          Title Safe (84%)
         </span>
       </div>
 
-      {/* Center Crosshair Marker */}
+      {/* Optional Platform UI Safe-Zone Boundary */}
+      {platformSafe && (
+        <div
+          data-testid="platform-safe-zone"
+          className="absolute border border-dashed border-amber-400/70 rounded-sm"
+          style={{
+            left: platformSafe.x,
+            top: platformSafe.y,
+            width: platformSafe.width,
+            height: platformSafe.height,
+          }}
+        >
+          <span className="absolute -bottom-4 right-1 text-[8px] font-bold font-mono text-amber-300/80 uppercase tracking-wider select-none">
+            {platformSafe.label}
+          </span>
+        </div>
+      )}
+
+      {/* Center Crosshair Marker (relative to viewport container) */}
       <div
         className="absolute w-4 h-px bg-accent/40"
         style={{
-          left: displayOffset.x + displayWidth / 2 - 8,
-          top: displayOffset.y + displayHeight / 2,
+          left: displayWidth / 2 - 8,
+          top: displayHeight / 2,
         }}
       />
       <div
         className="absolute h-4 w-px bg-accent/40"
         style={{
-          left: displayOffset.x + displayWidth / 2,
-          top: displayOffset.y + displayHeight / 2 - 8,
+          left: displayWidth / 2,
+          top: displayHeight / 2 - 8,
         }}
       />
     </div>
