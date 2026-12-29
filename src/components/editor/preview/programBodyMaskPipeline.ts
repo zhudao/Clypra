@@ -11,6 +11,12 @@ import {
 } from "@/features/body-effects/segmentation/maskLookahead";
 import { dlog, dspan, nextFlowId } from "@/lib/devLog";
 import { readClymatteFrame } from "@/features/body-effects/bake/clymatteClient";
+import {
+  isBakedBodyEffectRenderer,
+  isUsableSubjectMatteStatus,
+  resolveSubjectMattePreviewSource,
+} from "@/core/render/subjectMatteLayering";
+import { isSubjectMatteTimeCovered } from "@/features/body-effects/bake/matteArtifact";
 import type { NativeRasterLayerSnapshot } from "@/lib/platform/nativeCore";
 import {
   isTauriRuntime,
@@ -43,7 +49,7 @@ function bakedMatteParameters(effect: {
   parameters?: Record<string, unknown>;
   renderer: string;
 }): { clipId: string; clipHash: string; generationKey: string } | null {
-  if (effect.renderer !== "body_cutout" && effect.renderer !== "subject_cutout") {
+  if (!isBakedBodyEffectRenderer(effect.renderer)) {
     return null;
   }
   const artifact = effect.parameters?.matteArtifact;
@@ -51,7 +57,7 @@ function bakedMatteParameters(effect: {
   if (
     !artifact ||
     typeof artifact !== "object" ||
-    (artifact as { status?: unknown }).status !== "ready" ||
+    !isUsableSubjectMatteStatus((artifact as { status?: unknown }).status) ||
     typeof (artifact as { clipHash?: unknown }).clipHash !== "string" ||
     typeof clipId !== "string" ||
     clipId.length === 0
@@ -63,6 +69,16 @@ function bakedMatteParameters(effect: {
     clipHash: (artifact as { clipHash: string }).clipHash,
     generationKey: `${clipId}:${(artifact as { clipHash: string }).clipHash}`,
   };
+}
+
+function requiresBakedMatte(effect: {
+  parameters?: Record<string, unknown>;
+  renderer: string;
+}): boolean {
+  return (
+    isBakedBodyEffectRenderer(effect.renderer) &&
+    effect.parameters?.requiresBakedMatte === true
+  );
 }
 
 function r8FrameToImageData(frame: {
@@ -85,10 +101,33 @@ async function readAuthoritativeMatte(
   effect: { parameters?: Record<string, unknown>; renderer: string },
   time: number,
   isStale?: () => boolean,
-): Promise<{ hasBakedArtifact: boolean; mask: ImageData | null; stale?: boolean }> {
+): Promise<{
+  hasBakedArtifact: boolean;
+  mask: ImageData | null;
+  requiresBakedMatte: boolean;
+  stale?: boolean;
+}> {
   const baked = bakedMatteParameters(effect);
-  if (!baked) return { hasBakedArtifact: false, mask: null };
-  if (isStale?.()) return { hasBakedArtifact: true, mask: null, stale: true };
+  const artifactOnly = requiresBakedMatte(effect);
+  if (!baked) {
+    return { hasBakedArtifact: false, mask: null, requiresBakedMatte: artifactOnly };
+  }
+  if (isStale?.()) return { hasBakedArtifact: true, mask: null, requiresBakedMatte: artifactOnly, stale: true };
+  const artifact = effect.parameters?.matteArtifact as { startUs?: number; endUs?: number } | undefined;
+  if (
+    typeof artifact?.startUs === "number" &&
+    typeof artifact?.endUs === "number" &&
+    !isSubjectMatteTimeCovered(artifact as { startUs: number; endUs: number }, time)
+  ) {
+    dlog("preview", "clymatte:not-baked-here", {
+      clipId: baked.clipId,
+      matteGeneration: baked.clipHash,
+      time,
+      bakedStartUs: artifact.startUs,
+      bakedEndUs: artifact.endUs,
+    });
+    return { hasBakedArtifact: false, mask: null, requiresBakedMatte: artifactOnly };
+  }
   try {
     const frame = await readClymatteFrame(
       baked.clipId,
@@ -101,23 +140,23 @@ async function readAuthoritativeMatte(
         isStale,
       },
     );
-    if (isStale?.()) return { hasBakedArtifact: true, mask: null, stale: true };
+    if (isStale?.()) return { hasBakedArtifact: true, mask: null, requiresBakedMatte: artifactOnly, stale: true };
     if (!frame) {
       dlog("preview", "clymatte:frame-missing", {
         clipId: baked.clipId,
         matteGeneration: baked.clipHash,
         time,
       });
-      return { hasBakedArtifact: true, mask: null };
+      return { hasBakedArtifact: true, mask: null, requiresBakedMatte: artifactOnly };
     }
-    return { hasBakedArtifact: true, mask: r8FrameToImageData(frame) };
+    return { hasBakedArtifact: true, mask: r8FrameToImageData(frame), requiresBakedMatte: artifactOnly };
   } catch (error) {
     dlog("preview", "clymatte:frame-error", {
       clipId: baked.clipId,
       matteGeneration: baked.clipHash,
       errorName: error instanceof Error ? error.name : "unknown",
     });
-    return { hasBakedArtifact: true, mask: null };
+    return { hasBakedArtifact: true, mask: null, requiresBakedMatte: artifactOnly };
   }
 }
 
@@ -490,7 +529,10 @@ export function createProgramBodyMaskPipeline(
             "preview.canvas.body-mask",
             {
               presenter: "dom-canvas",
-              source: bakedSource ? "baked-clymatte" : "live-segmentation-fallback",
+              source: resolveSubjectMattePreviewSource({
+                requiresBakedMatte: requiresBakedMatte({ renderer, parameters: effect.parameters }),
+                hasBakedArtifact: Boolean(bakedSource),
+              }),
               clipId: layer.clipId,
               renderer,
               time: request.time,
@@ -521,14 +563,20 @@ export function createProgramBodyMaskPipeline(
               });
               continue;
             }
-            if (!authoritative.hasBakedArtifact) {
+            if (authoritative.requiresBakedMatte && !authoritative.hasBakedArtifact) {
+              dlog("preview", "clymatte:text-behind-awaiting-bake", {
+                clipId: layer.clipId,
+                renderer,
+                time: request.time,
+              });
+            } else if (!authoritative.hasBakedArtifact) {
               dlog("preview", "clymatte:live-segmentation-fallback", {
                 clipId: layer.clipId,
                 renderer,
                 time: request.time,
               });
             }
-            mask = authoritative.hasBakedArtifact
+            mask = authoritative.hasBakedArtifact || authoritative.requiresBakedMatte
               ? authoritative.mask
               : await segmentBodyMask(video, {
                   clipId: layer.clipId,
@@ -756,7 +804,10 @@ export function createProgramBodyMaskPipeline(
             "preview.canvas.body-mask",
             {
               presenter: "dom-canvas",
-              source: bakedSource ? "baked-clymatte" : "live-segmentation-fallback",
+              source: resolveSubjectMattePreviewSource({
+                requiresBakedMatte: requiresBakedMatte({ renderer, parameters: effect.parameters }),
+                hasBakedArtifact: Boolean(bakedSource),
+              }),
               clipId: layer.clipId,
               renderer,
               time: layer.sourceTime,
@@ -788,7 +839,16 @@ export function createProgramBodyMaskPipeline(
               isVisibleStale,
             );
             if (authoritative.stale) return null;
-            if (authoritative.hasBakedArtifact) return authoritative.mask;
+            if (authoritative.hasBakedArtifact || authoritative.requiresBakedMatte) {
+              if (authoritative.requiresBakedMatte && !authoritative.hasBakedArtifact) {
+                dlog("preview", "clymatte:text-behind-awaiting-bake", {
+                  clipId: layer.clipId,
+                  renderer,
+                  time: layer.sourceTime,
+                });
+              }
+              return authoritative.mask;
+            }
             dlog("preview", "clymatte:live-segmentation-fallback", {
               clipId: layer.clipId,
               renderer,

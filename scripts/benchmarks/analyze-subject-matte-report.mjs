@@ -91,13 +91,16 @@ function percentile(values, probability) {
 function bootstrapClipDelta(rows, candidate, opponent, split, seed, confidenceLevel, iterations = 2000) {
   const byClip = new Map();
   for (const row of rows) {
-    if (row.split !== split || row.metric !== "softIou") continue;
+    if ((split !== "all" && row.split !== split) || row.metric !== "softIou") continue;
     if (!byClip.has(row.clipId)) byClip.set(row.clipId, new Map());
-    byClip.get(row.clipId).set(row.model, row.value);
+    const byModel = byClip.get(row.clipId);
+    if (!byModel.has(row.model)) byModel.set(row.model, []);
+    if (finite(row.value)) byModel.get(row.model).push(row.value);
   }
   const paired = [...byClip.values()]
-    .filter((values) => finite(values.get(candidate)) && finite(values.get(opponent)))
-    .map((values) => values.get(candidate) - values.get(opponent));
+    .map((values) => [median(values.get(candidate) ?? []), median(values.get(opponent) ?? [])])
+    .filter(([candidateValue, opponentValue]) => finite(candidateValue) && finite(opponentValue))
+    .map(([candidateValue, opponentValue]) => candidateValue - opponentValue);
   if (paired.length === 0) return { clipCount: 0, delta: null, lower: null, upper: null };
   const random = seededRandom(seed);
   const samples = [];
@@ -115,6 +118,31 @@ function bootstrapClipDelta(rows, candidate, opponent, split, seed, confidenceLe
     lower: percentile(samples, alpha / 2),
     upper: percentile(samples, 1 - alpha / 2),
   };
+}
+
+function perClipModelMetrics(frameResults) {
+  const grouped = new Map();
+  for (const row of frameResults) {
+    if (!grouped.has(row.clipId)) grouped.set(row.clipId, { clipId: row.clipId, split: row.split, referenceTier: row.referenceTier, models: {} });
+    const clip = grouped.get(row.clipId);
+    if (!clip.models[row.model]) clip.models[row.model] = [];
+    clip.models[row.model].push(row);
+  }
+  return [...grouped.values()].map((clip) => ({
+    ...clip,
+    models: Object.fromEntries(Object.entries(clip.models).map(([model, rows]) => [model, {
+      frameCount: rows.length,
+      medianSoftIou: median(numericValues(rows.map((row) => row.softIou))),
+      medianFalseForegroundFraction: median(numericValues(rows.map((row) => row.falseForegroundFraction))),
+      medianFalseBackgroundFraction: median(numericValues(rows.map((row) => row.falseBackgroundFraction))),
+    }])),
+  }));
+}
+
+function authoritativeClipIds(manifest) {
+  return new Set(manifest.clips
+    .filter((clip) => (clip.referenceTier === "keyed" || clip.referenceTier === "hand-made") && clip.referenceStatus !== "reference-limited")
+    .map((clip) => clip.id));
 }
 
 function clipMetricRows(frameResults, metric) {
@@ -147,7 +175,18 @@ function categoryComparison(frameResults, categories, models, split) {
 }
 
 function decideRecommendation(manifest, frameResults, models, categoryResults, bootstrapIterations) {
-  const holdoutRows = frameResults.filter((row) => row.split === "holdout");
+  const eligibleClipIds = authoritativeClipIds(manifest);
+  const eligibleRows = frameResults.filter((row) => eligibleClipIds.has(row.clipId));
+  const holdoutRows = eligibleRows.filter((row) => row.split === "holdout");
+  const referenceClipCount = new Set(eligibleRows.filter((row) => finite(row.softIou)).map((row) => row.clipId)).size;
+  const holdoutClipCount = new Set(holdoutRows.filter((row) => finite(row.softIou)).map((row) => row.clipId)).size;
+  if (holdoutClipCount === 0) {
+    return {
+      status: "inconclusive",
+      reason: "No reference clips in this tier's holdout",
+      comparisons: [],
+    };
+  }
   const overall = models.map((model) => ({
     model,
     medianSoftIou: median(numericValues(holdoutRows.filter((row) => row.model === model).map((row) => row.softIou))),
@@ -194,13 +233,117 @@ function decideRecommendation(manifest, frameResults, models, categoryResults, b
       passes,
     };
   });
-  const winner = comparisons.every((comparison) => comparison.passes) ? candidate.model : null;
+  const allClipComparisons = ranked.slice(1).map((opponent, index) => ({
+    candidate: candidate.model,
+    opponent: opponent.model,
+    bootstrap: bootstrapClipDelta(
+      clipMetricRows(eligibleRows, "softIou"),
+      candidate.model,
+      opponent.model,
+      "all",
+      seedFromManifest(manifest) + 1000 + index,
+      manifest.decisionRule.confidenceLevel,
+      bootstrapIterations,
+    ),
+  }));
+  const winner = holdoutClipCount >= 2 && comparisons.every((comparison) => comparison.passes) ? candidate.model : null;
+  const provisionalLeader = holdoutClipCount < 2 ? candidate.model : null;
   return {
-    status: winner ? "winner" : "inconclusive",
-    model: winner,
-    reason: winner ? "Passed the manifest decision rule on holdout clips" : "No model passed every holdout decision rule",
+    status: winner ? "winner" : provisionalLeader ? "provisional-leader" : "tie",
+    model: winner ?? provisionalLeader,
+    autoEligible: Boolean(winner),
+    reason: winner
+      ? "Passed the manifest decision rule on holdout clips"
+      : provisionalLeader
+        ? `Provisional leader only: ${referenceClipCount} eligible reference clips remain after reference-limited exclusions, and the holdout contains one clip so its bootstrap interval is degenerate`
+        : "Paired bootstrap interval does not exclude zero; models are tied",
     comparisons,
+    allClipComparisons,
   };
+}
+
+function distribution(values) {
+  const sorted = values.filter(Number.isFinite).sort((left, right) => left - right);
+  if (sorted.length === 0) return { count: 0, min: null, p05: null, median: null, p95: null, max: null };
+  const percentile = (fraction) => sorted[Math.min(sorted.length - 1, Math.ceil((sorted.length - 1) * fraction))];
+  return { count: sorted.length, min: sorted[0], p05: percentile(0.05), median: percentile(0.5), p95: percentile(0.95), max: sorted[sorted.length - 1] };
+}
+
+export function calibrateEmptyFrameRule(manifest, report) {
+  const clipById = new Map(manifest.clips.map((clip) => [clip.id, clip]));
+  const personValues = [];
+  const personFreeValues = [];
+  const valuesByModel = new Map();
+  for (const row of report.frameResults ?? []) {
+    if (!Number.isFinite(row.confidentForegroundAreaFraction)) continue;
+    const clip = clipById.get(row.clipId);
+    const frame = clip?.frames?.find((item) => item.timestampUs === row.timestampUs);
+    if (frame?.calibrationExcluded === true) continue;
+    const role = clip?.fixtureRole ?? (clip?.categories?.includes("no-person") || clip?.categories?.includes("background") ? "no-person" : "person");
+    if (!valuesByModel.has(row.model)) valuesByModel.set(row.model, { person: [], personFree: [] });
+    const modelValues = valuesByModel.get(row.model);
+    const target = role === "no-person" || role === "background" ? modelValues.personFree : modelValues.person;
+    target.push(row.confidentForegroundAreaFraction);
+    if (role === "no-person" || role === "background") personFreeValues.push(row.confidentForegroundAreaFraction);
+    else personValues.push(row.confidentForegroundAreaFraction);
+  }
+  const person = distribution(personValues);
+  const personFree = distribution(personFreeValues);
+  const separable = person.count > 0 && personFree.count > 0 && personFree.max < person.min;
+  const threshold = separable ? (personFree.max + person.min) / 2 : null;
+  const byModel = Object.fromEntries([...valuesByModel.entries()].map(([model, values]) => {
+    const modelPerson = distribution(values.person);
+    const modelPersonFree = distribution(values.personFree);
+    const modelSeparable = modelPerson.count > 0 && modelPersonFree.count > 0 && modelPersonFree.max < modelPerson.min;
+    return [model, {
+      person: modelPerson,
+      personFree: modelPersonFree,
+      threshold: modelSeparable ? (modelPersonFree.max + modelPerson.min) / 2 : null,
+      margin: modelSeparable ? modelPerson.min - modelPersonFree.max : null,
+      overlap: !modelSeparable,
+    }];
+  }));
+  return {
+    status: separable ? "calibrated" : "needs-persistence-connected-component-test",
+    confidentAlphaThreshold: 128 / 255,
+    emptyFrameRule: "foreground area fraction <= calibrated threshold",
+    noPersonRule: "at least 95% of frames are empty",
+    threshold,
+    margin: separable ? person.min - personFree.max : null,
+    person,
+    personFree,
+    byModel,
+    overlap: !separable,
+    reason: separable
+      ? "Person and person-free foreground-area distributions are separated."
+      : "Foreground-area distributions overlap or one fixture class is missing; persistence and connected-component checks are required before choosing a threshold.",
+  };
+}
+
+function noPersonFalsePositiveSummary(manifest, frameResults) {
+  const noPersonClipIds = new Set(manifest.clips
+    .filter((clip) => clip.fixtureRole === "no-person" || clip.fixtureRole === "background" || clip.categories?.includes("no-person") || clip.categories?.includes("background"))
+    .map((clip) => clip.id));
+  const byModel = {};
+  for (const row of frameResults) {
+    if (!noPersonClipIds.has(row.clipId) || !Number.isFinite(row.confidentForegroundAreaFraction)) continue;
+    if (!byModel[row.model]) byModel[row.model] = { frameCount: 0, medianFalsePositiveAreaFraction: null, worstFalsePositiveAreaFraction: null, perClip: {} };
+    const summary = byModel[row.model];
+    summary.frameCount += 1;
+    if (!summary.perClip[row.clipId]) summary.perClip[row.clipId] = [];
+    summary.perClip[row.clipId].push(row.confidentForegroundAreaFraction);
+  }
+  for (const summary of Object.values(byModel)) {
+    const values = Object.values(summary.perClip).flat();
+    summary.medianFalsePositiveAreaFraction = median(values);
+    summary.worstFalsePositiveAreaFraction = values.length > 0 ? Math.max(...values) : null;
+    summary.perClip = Object.fromEntries(Object.entries(summary.perClip).map(([clipId, valuesForClip]) => [clipId, {
+      frameCount: valuesForClip.length,
+      medianFalsePositiveAreaFraction: median(valuesForClip),
+      worstFalsePositiveAreaFraction: Math.max(...valuesForClip),
+    }]));
+  }
+  return { fixtureCount: noPersonClipIds.size, byModel };
 }
 
 export function analyzeSubjectMatteReport(manifest, report, options = {}) {
@@ -222,6 +365,35 @@ export function analyzeSubjectMatteReport(manifest, report, options = {}) {
     ]))]),
   );
   const categoryResults = splits.flatMap((split) => categoryComparison(report.frameResults, categories, models, split));
+  const clipModelMetrics = perClipModelMetrics(
+    report.frameResults.filter((row) => row.referenceTier === "keyed" || row.referenceTier === "hand-made"),
+  ).map((clip) => {
+    const manifestClip = manifest.clips.find((item) => item.id === clip.clipId);
+    if (manifestClip?.referenceStatus !== "reference-limited") return clip;
+    return {
+      ...clip,
+      referenceStatus: "reference-limited",
+      referenceLimitReason: manifestClip.referenceLimitReason,
+      models: Object.fromEntries(Object.keys(clip.models).map((model) => [model, {
+        ...clip.models[model],
+        medianSoftIou: null,
+        medianFalseForegroundFraction: null,
+        medianFalseBackgroundFraction: null,
+      }])),
+    };
+  });
+  const lowBestModelMedianClips = clipModelMetrics
+    .map((clip) => ({
+      ...clip,
+      bestMedianSoftIou: Math.max(...Object.values(clip.models).map((model) => model.medianSoftIou ?? -Infinity)),
+    }))
+    .filter((clip) => finite(clip.bestMedianSoftIou) && clip.bestMedianSoftIou < 0.5)
+    .map((clip) => ({ clipId: clip.clipId, split: clip.split, bestMedianSoftIou: clip.bestMedianSoftIou }));
+  const manifestReviews = Object.fromEntries(
+    manifest.clips
+      .filter((clip) => clip.review)
+      .map((clip) => [clip.id, clip.review]),
+  );
   const bootstrapIterations = options.bootstrapIterations ?? 2000;
   const recommendationsByTier = Object.fromEntries(["provisional", "human-preference", "keyed", "hand-made"].map((tier) => {
     const tierRows = report.frameResults.filter((row) => row.referenceTier === tier);
@@ -245,6 +417,8 @@ export function analyzeSubjectMatteReport(manifest, report, options = {}) {
     ? recommendationsByTier["hand-made"]
     : recommendationsByTier["keyed"].status === "winner"
       ? recommendationsByTier["keyed"]
+      : recommendationsByTier["keyed"].status === "provisional-leader"
+        ? recommendationsByTier["keyed"]
       : report.frameResults.some((row) => row.referenceTier === "hand-made")
         ? recommendationsByTier["hand-made"]
         : report.frameResults.some((row) => row.referenceTier === "keyed")
@@ -252,8 +426,7 @@ export function analyzeSubjectMatteReport(manifest, report, options = {}) {
           : { status: "inconclusive", model: null, reason: "No authoritative reference tier passed the decision rule", comparisons: [] };
   const humanPreferenceWinner = options.humanPreference?.winner ?? null;
   const humanPreferenceDisagreement = Boolean(
-    recommendation.status === "winner" &&
-      recommendation.model &&
+    recommendation.model &&
       humanPreferenceWinner &&
       recommendation.model !== humanPreferenceWinner,
   );
@@ -271,8 +444,30 @@ export function analyzeSubjectMatteReport(manifest, report, options = {}) {
     categories: categoryResults,
     recommendation,
     recommendationsByTier,
+    clipModelMetrics,
+    modelPairwiseIoU: report.modelPairwiseClipResults ?? [],
+    contiguousFlicker: report.contiguousFlicker ?? [],
+    productionModelSummaries: report.productionModelSummaries ?? [],
+    productionContiguousFlicker: report.productionContiguousFlicker ?? [],
+    productionArtifact: {
+      frameCount: report.productionArtifactFrameCount ?? 0,
+      cacheHits: report.productionArtifactCacheHits ?? 0,
+      cacheMisses: report.productionArtifactCacheMisses ?? 0,
+      enabled: Array.isArray(report.productionModelSummaries) && report.productionModelSummaries.length > 0,
+    },
+    compositeTest: {
+      status: (report.textBehindRenderPaths?.length ?? 0) === report.frameResults.length ? "generated" : "incomplete",
+      renderCount: report.textBehindRenderPaths?.length ?? 0,
+      expectedCount: report.frameResults.length,
+      note: "Generated SVG text-behind composites are evidence; raster export parity remains a Gate 1 verification item.",
+    },
+    allClipPairedDifferences: recommendation.allClipComparisons ?? [],
+    lowBestModelMedianClips,
+    clipReviewReasons: manifestReviews,
     humanPreference: options.humanPreference ?? null,
     humanPreferenceDisagreement,
+    emptyFrameCalibration: calibrateEmptyFrameRule(manifest, report),
+    noPersonFalsePositive: noPersonFalsePositiveSummary(manifest, report.frameResults),
   };
 }
 

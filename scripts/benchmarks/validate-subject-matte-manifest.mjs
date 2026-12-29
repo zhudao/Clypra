@@ -8,6 +8,7 @@ const CATEGORIES = new Set([
   "green-screen", "hair", "motion-blur", "hands", "loose-clothing",
   "glasses", "similar-colour-background", "low-light", "backlight",
   "two-people", "small-subject", "fast-movement", "partial-occlusion",
+  "background", "no-person",
 ]);
 
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -98,7 +99,27 @@ function frame(value, clip, clipIndex, frameIndex, errors) {
   }
   required(value, ["timestampUs"], location, errors);
   integer(value.timestampUs, location + ".timestampUs", errors, 0);
-  if (value.reference === undefined && (clip.referenceTier === "keyed" || clip.referenceTier === "hand-made")) {
+  if (value.calibrationExcluded !== undefined && typeof value.calibrationExcluded !== "boolean") errors.push(location + ".calibrationExcluded must be boolean");
+  if (value.decodedFrame !== undefined) {
+    const decoded = value.decodedFrame;
+    if (!isRecord(decoded)) {
+      errors.push(location + ".decodedFrame must be an object");
+    } else {
+      required(decoded, ["frameIndex", "path", "sha256", "width", "height"], location + ".decodedFrame", errors);
+      integer(decoded.frameIndex, location + ".decodedFrame.frameIndex", errors, 0);
+      string(decoded.path, location + ".decodedFrame.path", errors);
+      sha256(decoded.sha256, location + ".decodedFrame.sha256", errors);
+      integer(decoded.width, location + ".decodedFrame.width", errors, 16, 16384);
+      integer(decoded.height, location + ".decodedFrame.height", errors, 16, 16384);
+      if (decoded.width !== undefined && decoded.width !== clip.width) {
+        errors.push(location + ".decodedFrame.width must match the evaluation clip width");
+      }
+      if (decoded.height !== undefined && decoded.height !== clip.height) {
+        errors.push(location + ".decodedFrame.height must match the evaluation clip height");
+      }
+    }
+  }
+  if (value.reference === undefined && (clip.referenceTier === "keyed" || clip.referenceTier === "hand-made") && clip.referenceStatus !== "reference-limited") {
     errors.push(location + ".reference is required for authoritative reference tiers");
     return;
   }
@@ -130,6 +151,16 @@ function clip(value, index, errors) {
   if (typeof value.id === "string" && !ID.test(value.id)) errors.push(location + ".id is invalid");
   if (!["development", "holdout"].includes(value.split)) errors.push(location + ".split is invalid");
   if (!["provisional", "human-preference", "keyed", "hand-made"].includes(value.referenceTier)) errors.push(location + ".referenceTier is invalid");
+  if (value.referenceStatus !== undefined && value.referenceStatus !== "reference-limited") errors.push(location + ".referenceStatus is invalid");
+  if (value.referenceStatus === "reference-limited") string(value.referenceLimitReason, location + ".referenceLimitReason", errors);
+  if (value.fixtureRole !== undefined && !["person", "background", "no-person"].includes(value.fixtureRole)) errors.push(location + ".fixtureRole is invalid");
+  if (value.productionArtifacts !== undefined) {
+    if (!isRecord(value.productionArtifacts)) errors.push(location + ".productionArtifacts must be an object keyed by model id");
+    else for (const [modelId, artifactPath] of Object.entries(value.productionArtifacts)) {
+      if (!ID.test(modelId)) errors.push(location + `.productionArtifacts.${modelId} has an invalid model id`);
+      string(artifactPath, location + `.productionArtifacts.${modelId}`, errors);
+    }
+  }
   sha256(value.sourceSha256, location + ".sourceSha256", errors);
   if (!isRecord(value.source)) {
     errors.push(location + ".source must be an object");
@@ -148,6 +179,16 @@ function clip(value, index, errors) {
   } else {
     if (new Set(value.categories).size !== value.categories.length) errors.push(location + ".categories must be unique");
     for (const category of value.categories) if (!CATEGORIES.has(category)) errors.push(location + ".categories contains an unknown category: " + category);
+  }
+  if (value.review !== undefined) {
+    if (!isRecord(value.review)) errors.push(location + ".review must be an object");
+    else {
+      required(value.review, ["reason", "note"], location + ".review", errors);
+      if (!["reference-hole", "model-miss", "footage-difficulty"].includes(value.review.reason)) {
+        errors.push(location + ".review.reason is invalid");
+      }
+      string(value.review.note, location + ".review.note", errors);
+    }
   }
   if (!Array.isArray(value.frames) || value.frames.length < 3) {
     errors.push(location + ".frames must contain at least three reference frames");

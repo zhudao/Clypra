@@ -1,0 +1,587 @@
+import Foundation
+
+// Minimal stubs so production pure-Foundation files compile standalone without the dylib or UI.
+struct CatalogItem { var tags: [String] = [] }
+enum ClypraEngineHost {
+    static func devLog(category: String, level: String = "info", msg: String, fieldsJson: String = "{}") {}
+}
+
+private var passed = 0
+private var failed = 0
+
+private func expect(_ cond: Bool, _ name: String, _ detail: String = "") {
+    if cond {
+        passed += 1
+    } else {
+        failed += 1
+        print("FAIL: \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+    }
+}
+
+private func expectNear(_ a: Double, _ b: Double, _ tol: Double = 0.001, _ name: String) {
+    expect(abs(a - b) <= tol, name, "got \(a), expected \(b)")
+}
+
+private func makeClip(
+    id: String,
+    trackId: String,
+    kind: ClipKind = .video,
+    start: Double = 0,
+    dur: Double = 5,
+    trimStart: Double = 0,
+    mediaDur: Double = 10,
+    speed: Float = 1.0,
+    mediaAssetId: String? = "asset-1"
+) -> Clip {
+    Clip(
+        id: id,
+        trackId: trackId,
+        mediaAssetId: mediaAssetId,
+        kind: kind,
+        name: id,
+        startTimeSec: start,
+        durationSec: dur,
+        trimStartSec: trimStart,
+        mediaDurationSec: mediaDur,
+        speed: speed,
+        colorSeedHex: 0x123456,
+        aspectLabel: "16:9"
+    )
+}
+
+@main
+struct MobileUnitTests {
+    static func main() {
+        // 1. TimelineRules: minClipDuration (touch-safe 0.15s floor, frame-aligned below ~6.7fps)
+        expectNear(TimelineRules.minClipDuration(fps: 30), 0.15, 0.002, "minClipDuration 30fps touch floor")
+        expectNear(TimelineRules.minClipDuration(fps: 60), 0.15, 0.002, "minClipDuration 60fps touch floor")
+        expectNear(TimelineRules.minClipDuration(fps: 5), 0.20, 0.002, "minClipDuration 5fps frame duration")
+        expect(TimelineRules.minClipDuration(fps: 0) >= 0.15, "minClipDuration 0fps safe floor")
+
+        // 2. TimelineRules: track compatibility
+        expect(TimelineRules.isTrackCompatible(clipKind: .video, trackType: .video), "video on video track")
+        expect(TimelineRules.isTrackCompatible(clipKind: .image, trackType: .overlay), "image on overlay track")
+        expect(TimelineRules.isTrackCompatible(clipKind: .audio, trackType: .audio), "audio on audio track")
+        expect(!TimelineRules.isTrackCompatible(clipKind: .audio, trackType: .video), "audio rejected on video track")
+        expect(!TimelineRules.isTrackCompatible(clipKind: .text, trackType: .audio), "text rejected on audio track")
+        expect(TimelineRules.isTrackCompatible(clipKind: .caption, trackType: .caption), "caption on caption track")
+
+        // 3. TimelineRules: Option A layer z-index stacking
+        let tracks = [
+            Track(id: "t-v0", type: .video, name: "V1", index: 0),
+            Track(id: "t-ov", type: .overlay, name: "IMG", index: 1),
+            Track(id: "t-tx", type: .text, name: "TX", index: 2),
+            Track(id: "t-a1", type: .audio, name: "A1", index: 3)
+        ]
+        let zMap = TimelineRules.layerZIndexMap(tracks: tracks)
+        expect((zMap["t-v0"] ?? -1) < (zMap["t-ov"] ?? -1), "overlay renders above main video")
+        expect((zMap["t-ov"] ?? -1) < (zMap["t-tx"] ?? -1), "text renders above overlay")
+
+        // 4. TimelineRules: clampTrim (video finite bounds, speed-aware, still unlimited)
+        let vClip = makeClip(id: "c1", trackId: "t-v0", kind: .video, start: 0, dur: 5, trimStart: 2, mediaDur: 10, speed: 1.0)
+        let negLeft = TimelineRules.clampTrim(clip: vClip, newStartSec: -2, newDurationSec: 5, newTrimStartSec: -1, fps: 30)
+        expectNear(negLeft.start, 0, 0.0001, "clampTrim clamps negative start to 0")
+        expectNear(negLeft.trimStart, 0, 0.0001, "clampTrim clamps negative trimStart to 0")
+
+        let overEnd = TimelineRules.clampTrim(clip: vClip, newStartSec: 0, newDurationSec: 50, newTrimStartSec: 2, fps: 30)
+        expectNear(overEnd.duration, 8.0, 0.001, "clampTrim caps video duration at mediaDuration - trimStart")
+
+        let fastClip = makeClip(id: "c2", trackId: "t-v0", kind: .video, start: 0, dur: 2, trimStart: 2, mediaDur: 10, speed: 2.0)
+        let fastOver = TimelineRules.clampTrim(clip: fastClip, newStartSec: 0, newDurationSec: 20, newTrimStartSec: 2, fps: 30)
+        expectNear(fastOver.duration, 4.0, 0.001, "clampTrim respects 2x playback speed")
+
+        let imgClip = makeClip(id: "img1", trackId: "t-v0", kind: .image, start: 0, dur: 3, trimStart: 0, mediaDur: 3, speed: 1.0)
+        let imgExt = TimelineRules.clampTrim(clip: imgClip, newStartSec: 0, newDurationSec: 30, newTrimStartSec: 0, fps: 30)
+        expectNear(imgExt.duration, 30.0, 0.001, "still image extends beyond initial duration")
+
+        // 5. TimelineRules: overlap & non-overlapping resolution
+        let existing = [
+            makeClip(id: "a", trackId: "t-v0", start: 0, dur: 4),
+            makeClip(id: "b", trackId: "t-v0", start: 4, dur: 4)
+        ]
+        expect(!TimelineRules.hasOverlap(start: 4, duration: 2, trackId: "t-v0", ignoreClipId: "b", clips: existing), "touching edge is not overlap")
+        expect(TimelineRules.hasOverlap(start: 2, duration: 3, trackId: "t-v0", ignoreClipId: nil, clips: existing), "interior collision detected")
+        expect(!TimelineRules.hasOverlap(start: 8, duration: 2, trackId: "t-v0", ignoreClipId: nil, clips: existing), "appending at tail has no overlap")
+
+        // 6. TimelineRules: detectGaps
+        let gapped = [
+            makeClip(id: "g1", trackId: "t-v0", start: 1.5, dur: 2.0),
+            makeClip(id: "g2", trackId: "t-v0", start: 3.52, dur: 1.0), // tiny epsilon ignored
+            makeClip(id: "g3", trackId: "t-v0", start: 6.5, dur: 2.0)
+        ]
+        let gaps = TimelineRules.detectGaps(on: "t-v0", clips: gapped)
+        expect(gaps.count == 2, "detectGaps finds leading + interior gap (ignores 20ms epsilon)", "got \(gaps.count)")
+        if gaps.count == 2 {
+            expectNear(gaps[0].startTimeSec, 0.0, 0.001, "leading gap starts at 0")
+            expectNear(gaps[0].durationSec, 1.5, 0.001, "leading gap duration")
+            expectNear(gaps[1].startTimeSec, 4.52, 0.001, "interior gap starts at 4.52")
+            expectNear(gaps[1].durationSec, 1.98, 0.001, "interior gap duration")
+        }
+
+        // 7. TimelineRules: magnetic snap + escape hysteresis
+        let snapClips = [makeClip(id: "s1", trackId: "t-v0", start: 0, dur: 5)]
+        let snapped = TimelineRules.evaluateDragSnap(
+            candidateStartSec: 5.04,
+            clipDurationSec: 2.0,
+            ignoreClipId: "drag",
+            clips: snapClips,
+            tracks: tracks,
+            playheadSec: 12.0,
+            sequenceEndSec: 12.0,
+            pixelsPerSecond: 100.0,
+            snapEnabled: true,
+            currentAnchorSec: nil
+        )
+        expect(snapped.snapped, "head snaps inside 8dp threshold")
+        expectNear(snapped.startTimeSec, 5.0, 0.001, "snaps cleanly to 5.0s tail")
+
+        let escaped = TimelineRules.evaluateDragSnap(
+            candidateStartSec: 5.30,
+            clipDurationSec: 2.0,
+            ignoreClipId: "drag",
+            clips: snapClips,
+            tracks: tracks,
+            playheadSec: 12.0,
+            sequenceEndSec: 12.0,
+            pixelsPerSecond: 100.0,
+            snapEnabled: true,
+            currentAnchorSec: 5.0
+        )
+        expect(!escaped.snapped, "escapes hysteresis outside 18dp threshold")
+
+        let disabled = TimelineRules.evaluateDragSnap(
+            candidateStartSec: 5.01,
+            clipDurationSec: 2.0,
+            ignoreClipId: "drag",
+            clips: snapClips,
+            tracks: tracks,
+            playheadSec: 5.0,
+            sequenceEndSec: 10.0,
+            pixelsPerSecond: 100.0,
+            snapEnabled: false,
+            currentAnchorSec: nil
+        )
+        expect(!disabled.snapped, "snap disabled leaves position untouched")
+
+        // 8. TimelineRules: findJoinableNextClip
+        let left = makeClip(id: "L", trackId: "t-v0", start: 0, dur: 3.0, trimStart: 0.0, mediaDur: 10.0, mediaAssetId: "/a.mp4")
+        let right = makeClip(id: "R", trackId: "t-v0", start: 3.0, dur: 4.0, trimStart: 3.0, mediaDur: 10.0, mediaAssetId: "/a.mp4")
+        let moved = makeClip(id: "M", trackId: "t-v0", start: 4.0, dur: 4.0, trimStart: 3.0, mediaDur: 10.0, mediaAssetId: "/a.mp4")
+        expect(TimelineRules.findJoinableNextClip(for: left, clips: [left, right])?.id == "R", "adjacent split clips are joinable")
+        expect(TimelineRules.findJoinableNextClip(for: left, clips: [left, moved]) == nil, "gapped clips are not joinable")
+
+        // 9. SubtitleTools: parse/format/round-trip/word index
+        expectNear(SubtitleTools.parseTime("00:01:02,500"), 62.5, 0.001, "parseTime SRT comma")
+        expectNear(SubtitleTools.parseTime("00:01:02.500"), 62.5, 0.001, "parseTime VTT dot")
+        expect(SubtitleTools.formatTime(62.5, vtt: false) == "00:01:02,500", "formatTime SRT")
+        expect(SubtitleTools.formatTime(62.5, vtt: true) == "00:01:02.500", "formatTime VTT")
+
+        let srtSample = """
+        1
+        00:00:00,000 --> 00:00:02,000
+        Hello world
+
+        2
+        00:00:02,500 --> 00:00:04,000
+        Second cue
+        """
+        let cues = SubtitleTools.parseSubtitles(srtSample)
+        expect(cues.count == 2, "parseSubtitles parses 2 SRT cues", "got \(cues.count)")
+        if cues.count == 2 {
+            expect(cues[0].text == "Hello world", "first cue text")
+            expectNear(cues[1].startSec, 2.5, 0.001, "second cue start")
+        }
+        let vttSample = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nLine one\n"
+        let vttCues = SubtitleTools.parseSubtitles(vttSample)
+        expect(vttCues.count == 1 && vttCues[0].text == "Line one", "parseSubtitles parses VTT")
+
+        let scriptCues = SubtitleTools.splitScriptIntoCues("First sentence here. Second short one!", startSec: 0, wordsPerCue: 4, wordsPerSecond: 2.0)
+        expect(scriptCues.count >= 2, "splitScriptIntoCues splits script into multiple cues")
+
+        expect(SubtitleTools.resolveActiveWordIndex(text: "one two three four", localSec: 0.0, durationSec: 4.0) == 0, "active word at start")
+        expect(SubtitleTools.resolveActiveWordIndex(text: "one two three four", localSec: 2.5, durationSec: 4.0) == 2, "active word at mid")
+        expect(SubtitleTools.resolveActiveWordIndex(text: "one two three four", localSec: 9.0, durationSec: 4.0) == 3, "active word clamped at EOF")
+
+        // 10. ProjectPersistence: portable Documents:// URI handling
+        let rotated = "/var/mobile/Containers/Data/Application/OLD-UUID/Documents/media/vo_123.m4a"
+        expect(ProjectPersistence.toPortablePath(rotated) == "documents://media/vo_123.m4a", "toPortablePath collapses rotated sandbox UUID")
+        expect(ProjectPersistence.toPortablePath("/other/path/clip.mp4") == "/other/path/clip.mp4", "toPortablePath leaves non-Documents paths intact")
+        let resolved = ProjectPersistence.resolvePortablePath("documents://media/vo_123.m4a")
+        expect(resolved.hasSuffix("/Documents/media/vo_123.m4a"), "resolvePortablePath expands documents:// URI", "got \(resolved)")
+
+        // 11. Keyframe interpolation & endpoint clamping
+        var kfClip = makeClip(id: "kf1", trackId: "t-v0", start: 0, dur: 4.0)
+        kfClip.keyframes = [
+            Keyframe(id: "k1", timeOffsetSec: 1.0, property: "scale", value: 1.0),
+            Keyframe(id: "k2", timeOffsetSec: 3.0, property: "scale", value: 2.0),
+            Keyframe(id: "k3", timeOffsetSec: 0.0, property: "opacity", value: 0.0),
+            Keyframe(id: "k4", timeOffsetSec: 2.0, property: "opacity", value: 1.0)
+        ]
+        expectNear(Double(TimelineRules.evaluateClipTransform(clip: kfClip, localSec: 0.0).scale), 1.0, 0.001, "kf scale clamped before first")
+        expectNear(Double(TimelineRules.evaluateClipTransform(clip: kfClip, localSec: 2.0).scale), 1.5, 0.001, "kf scale linear mid")
+        expectNear(Double(TimelineRules.evaluateClipTransform(clip: kfClip, localSec: 4.0).scale), 2.0, 0.001, "kf scale clamped after last")
+        expectNear(Double(TimelineRules.evaluateClipTransform(clip: kfClip, localSec: 1.0).opacity), 0.5, 0.001, "kf opacity linear mid")
+        expectNear(Double(TimelineRules.evaluateClipTransform(clip: kfClip, localSec: 3.0).opacity), 1.0, 0.001, "kf opacity clamped after last")
+
+        // 12. previewQuality output scaling (even dimensions, valid Rust QualityTier enum strings)
+        let qFull = TimelineRules.previewOutputSize(canvasWidth: 1080, canvasHeight: 1920, quality: "Full")
+        expect(qFull.width == 1080 && qFull.height == 1920 && qFull.tier == "full", "previewQuality Full")
+        let qHigh = TimelineRules.previewOutputSize(canvasWidth: 1080, canvasHeight: 1920, quality: "High")
+        expect(qHigh.width == 810 && qHigh.height == 1440 && qHigh.tier == "full", "previewQuality High")
+        let qMed = TimelineRules.previewOutputSize(canvasWidth: 1080, canvasHeight: 1920, quality: "Med")
+        expect(qMed.width == 540 && qMed.height == 960 && qMed.tier == "half", "previewQuality Med")
+        let qLow = TimelineRules.previewOutputSize(canvasWidth: 1080, canvasHeight: 1920, quality: "Low")
+        expect(qLow.width % 2 == 0 && qLow.height % 2 == 0 && qLow.tier == "quarter", "previewQuality Low even dims")
+
+        // 13. Undo/Redo reliability contract: push, undo, redo, branching truncation, cap 100, gesture no-op suppression, jumpToHistory
+        var hList: [EditCommand] = []
+        var hCursor = -1
+        let maxEntries = 100
+        func push(_ label: String, before: [Clip], after: [Clip]) {
+            if before == after { return }
+            let cmd = EditCommand(id: "c-\(hList.count)", label: label, timestampLabel: "00:00", beforeTracks: tracks, beforeClips: before, afterTracks: tracks, afterClips: after)
+            hList = hCursor >= 0 ? Array(hList.prefix(hCursor + 1)) : []
+            hList.append(cmd)
+            if hList.count > maxEntries { hList.removeFirst(hList.count - maxEntries) }
+            hCursor = hList.count - 1
+        }
+        let baseClip = makeClip(id: "u1", trackId: "t-v0", start: 0, dur: 5)
+        var mod1 = baseClip; mod1.volume = 0.5
+        var mod2 = mod1; mod2.textLetterSpacing = 3.5; mod2.textStrokeWidth = 2.0; mod2.textBgOpacity = 0.6; mod2.textBgRadius = 14
+        var branch = baseClip; branch.textValign = "top"
+        push("No-op", before: [baseClip], after: [baseClip])
+        expect(hList.isEmpty && hCursor == -1, "undo no-op suppressed")
+        push("Vol", before: [baseClip], after: [mod1])
+        push("TextStyle", before: [mod1], after: [mod2])
+        expect(hList.count == 2 && hCursor == 1, "undo stack pushed 2 commands")
+        // Undo one -> cursor at 0, restores mod1
+        let undone1 = hList[hCursor]; hCursor -= 1
+        expectNear(Double(undone1.beforeClips[0].volume), 0.5, 0.001, "undo restores pre-TextStyle clip")
+        expect(undone1.beforeClips[0].textStrokeWidth == nil, "undo removes strokeWidth")
+        // Redo -> cursor at 1, restores mod2 with all new text properties
+        hCursor += 1
+        let redone1 = hList[hCursor]
+        expectNear(Double(redone1.afterClips[0].textLetterSpacing ?? 0), 3.5, 0.001, "redo preserves textLetterSpacing")
+        expectNear(Double(redone1.afterClips[0].textBgRadius ?? 0), 14.0, 0.001, "redo preserves textBgRadius")
+        // Undo once then branch -> truncates future redo entry
+        hCursor -= 1
+        push("Branch", before: [mod1], after: [branch])
+        expect(hList.count == 2 && hCursor == 1 && hList.last?.label == "Branch", "branching truncates redo tail")
+        expect(hList[1].afterClips[0].textValign == "top", "branch preserves textValign")
+        // Cap at 100 entries
+        for i in 0..<130 {
+            var next = baseClip; next.offsetX = Float(i)
+            var prev = baseClip; prev.offsetX = Float(i - 1)
+            push("Step \(i)", before: [prev], after: [next])
+        }
+        expect(hList.count == 100 && hCursor == 99, "history capped at 100 entries", "got count=\(hList.count), cursor=\(hCursor)")
+        // jumpToHistory restores exact state
+        let jumpIdx = 25
+        hCursor = jumpIdx
+        expect(hList[hCursor].afterClips.count == 1, "jumpToHistory lands on valid snapshot")
+
+        // 14. Extended Text clip fields preserved across Codable round-trip
+        let styledClip = mod2
+        if let encoded = try? JSONEncoder().encode(styledClip),
+           let decoded = try? JSONDecoder().decode(Clip.self, from: encoded) {
+            expectNear(Double(decoded.textLetterSpacing ?? 0), 3.5, 0.001, "Codable preserves textLetterSpacing")
+            expectNear(Double(decoded.textStrokeWidth ?? 0), 2.0, 0.001, "Codable preserves textStrokeWidth")
+            expectNear(Double(decoded.textBgOpacity ?? 0), 0.6, 0.001, "Codable preserves textBgOpacity")
+            expectNear(Double(decoded.textBgRadius ?? 0), 14.0, 0.001, "Codable preserves textBgRadius")
+        } else {
+            expect(false, "Codable round-trip for styled text clip")
+        }
+
+        // 15. Stereo pan gain curve parity (center, hard left, hard right, mid)
+        func panGains(_ pan: Float) -> (Float, Float) {
+            let p = max(Float(-1), min(Float(1), pan))
+            return (p > 0 ? 1 - p : 1, p < 0 ? 1 + p : 1)
+        }
+        let pc = panGains(0.0); expectNear(Double(pc.0), 1.0, 0.001, "pan center L=1"); expectNear(Double(pc.1), 1.0, 0.001, "pan center R=1")
+        let pl = panGains(-1.0); expectNear(Double(pl.0), 1.0, 0.001, "pan left L=1"); expectNear(Double(pl.1), 0.0, 0.001, "pan left R=0")
+        let pr = panGains(1.0); expectNear(Double(pr.0), 0.0, 0.001, "pan right L=0"); expectNear(Double(pr.1), 1.0, 0.001, "pan right R=1")
+        let pm = panGains(0.4); expectNear(Double(pm.0), 0.6, 0.001, "pan R40% L=0.6"); expectNear(Double(pm.1), 1.0, 0.001, "pan R40% R=1")
+
+        // 16. Extended color adjust fields Codable round-trip
+        var graded = baseClip
+        graded.temperature = 0.35; graded.tint = -0.2; graded.brightness = 0.15; graded.vignette = 0.4; graded.grainIntensity = 0.25
+        if let enc = try? JSONEncoder().encode(graded), let dec = try? JSONDecoder().decode(Clip.self, from: enc) {
+            expectNear(Double(dec.temperature ?? 0), 0.35, 0.001, "Codable preserves temperature")
+            expectNear(Double(dec.tint ?? 0), -0.2, 0.001, "Codable preserves tint")
+            expectNear(Double(dec.brightness ?? 0), 0.15, 0.001, "Codable preserves brightness")
+            expectNear(Double(dec.vignette ?? 0), 0.4, 0.001, "Codable preserves vignette")
+            expectNear(Double(dec.grainIntensity ?? 0), 0.25, 0.001, "Codable preserves grainIntensity")
+        } else {
+            expect(false, "Codable round-trip for color adjust fields")
+        }
+
+        // 17. ExportPreflight validation, bitrate scaling, orphan cleanup & privacy scrubbing
+        let goodDev = ExportDeviceSnapshot(
+            freeBytes: 4_000_000_000,
+            batteryPercent: 85,
+            isCharging: false,
+            isThermalThrottled: false,
+            supports4k60: true,
+            supportsHevc: true,
+            isOnline: true,
+            osLabel: "iOS 18.6",
+            deviceLabel: "iPhone"
+        )
+        let emptyProj = Project(id: "pe", name: "Empty", aspectRatio: "9:16", width: 1080, height: 1920, tracks: tracks, clips: [], updatedAtLabel: "now")
+        let rEmpty = ExportPreflight.evaluate(project: emptyProj, config: ExportConfig(), device: goodDev)
+        expect(!rEmpty.canExport && rEmpty.blockers.first?.code == .emptyTimeline, "preflight blocks empty timeline")
+
+        let realClip = makeClip(id: "mc1", trackId: "t-v0", start: 0, dur: 5, mediaAssetId: "/missing/clip.mp4")
+        let missProj = Project(id: "pm", name: "Miss", aspectRatio: "9:16", width: 1080, height: 1920, tracks: tracks, clips: [realClip], updatedAtLabel: "now")
+        let rMiss = ExportPreflight.evaluate(project: missProj, config: ExportConfig(), device: goodDev, fileExists: { _ in false })
+        expect(!rMiss.canExport && rMiss.blockers.first?.code == .missingMedia, "preflight blocks missing local file")
+
+        let rOk = ExportPreflight.evaluate(project: missProj, config: ExportConfig(), device: goodDev, fileExists: { _ in true })
+        expect(rOk.canExport && rOk.isClean, "preflight clean when file exists and device healthy")
+
+        let lowDisk = ExportDeviceSnapshot(freeBytes: 20_000_000, batteryPercent: 80, isCharging: false, isThermalThrottled: false, supports4k60: true, supportsHevc: true, isOnline: true, osLabel: "iOS 18.6", deviceLabel: "iPhone")
+        let rDisk = ExportPreflight.evaluate(project: missProj, config: ExportConfig(), device: lowDisk, fileExists: { _ in true })
+        expect(!rDisk.canExport && rDisk.blockers.first?.code == .lowDiskSpace, "preflight blocks low disk space")
+
+        let warmLowBat = ExportDeviceSnapshot(freeBytes: 4_000_000_000, batteryPercent: 11, isCharging: false, isThermalThrottled: true, supports4k60: false, supportsHevc: false, isOnline: true, osLabel: "iOS 18.6", deviceLabel: "iPhone")
+        let r4k60 = ExportPreflight.evaluate(project: missProj, config: ExportConfig(resolution: "4K", fps: 60, quality: "Master"), device: warmLowBat, fileExists: { _ in true })
+        expect(!r4k60.canExport && r4k60.blockers.contains(where: { $0.code == .unsupportedCodec }), "preflight blocks unsupported 4K60")
+        expect(r4k60.warnings.count == 2, "preflight warns on low battery and thermal", "got \(r4k60.warnings.count)")
+
+        let rHevc = ExportPreflight.evaluate(project: missProj, config: ExportConfig(resolution: "1080p", fps: 30, quality: "High", codec: "hevc"), device: warmLowBat, fileExists: { _ in true })
+        expect(!rHevc.canExport && rHevc.blockers.contains(where: { $0.code == .unsupportedCodec }), "preflight blocks unsupported HEVC")
+
+        let bBal = ExportPreflight.targetVideoBitrateMbps(config: ExportConfig(resolution: "1080p", fps: 30, quality: "Balanced"))
+        let bHigh = ExportPreflight.targetVideoBitrateMbps(config: ExportConfig(resolution: "1080p", fps: 30, quality: "High"))
+        let bMaster = ExportPreflight.targetVideoBitrateMbps(config: ExportConfig(resolution: "1080p", fps: 30, quality: "Master"))
+        let bHevc = ExportPreflight.targetVideoBitrateMbps(config: ExportConfig(resolution: "1080p", fps: 30, quality: "High", codec: "hevc"))
+        expect(bBal < bHigh && bHigh < bMaster, "quality bitrate scales Balanced < High < Master")
+        expect(bHevc < bHigh, "HEVC bitrate lower than H.264")
+
+        let scrub = ExportPreflight.scrubbedDiagnostics(project: missProj, config: ExportConfig(), code: .muxOrIntegrity, detail: "Failed at /Users/alice/secret/video.mp4", device: goodDev)
+        expect(!scrub.contains("/Users/alice") && scrub.contains("<path>") && scrub.contains("EXP-MUX-004"), "diagnostics scrub personal paths")
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("clypra-orphan-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let orphanFile = tmpDir.appendingPathComponent("clip_123.tmp.mp4")
+        let keepFile = tmpDir.appendingPathComponent("final_123.mp4")
+        try? Data([1, 2, 3]).write(to: orphanFile)
+        try? Data([4, 5, 6]).write(to: keepFile)
+        let removed = ExportPreflight.cleanupOrphanTempFiles(in: tmpDir, olderThanSec: 0)
+        expect(removed == 1 && !FileManager.default.fileExists(atPath: orphanFile.path) && FileManager.default.fileExists(atPath: keepFile.path), "orphan cleanup removes only *.tmp.mp4")
+        try? FileManager.default.removeItem(at: tmpDir)
+
+        // 18. ExportPreflight source-aware quality recommendation & upscale warnings
+        let src720 = ExportSourceProfile(maxShortSidePx: 720, maxFps: 30, videoCount: 1, imageCount: 0)
+        let rec720 = ExportPreflight.recommend(source: src720, device: goodDev)
+        expect(rec720.resolution == "720p" && rec720.fps == 30, "recommend 720p 30fps for 720p source")
+        expect(ExportPreflight.upscaleWarning(config: ExportConfig(resolution: "4K", fps: 30, quality: "Master"), source: src720) != nil, "upscale warning flags 4K on 720p")
+        expect(ExportPreflight.upscaleWarning(config: ExportConfig(resolution: "720p", fps: 60, quality: "High"), source: src720) != nil, "upscale warning flags 60fps on 30fps")
+        expect(ExportPreflight.upscaleWarning(config: ExportConfig(resolution: "720p", fps: 30, quality: "Balanced"), source: src720) == nil, "no upscale warning when matched to source")
+        let src4k = ExportSourceProfile(maxShortSidePx: 2160, maxFps: 60, videoCount: 1, imageCount: 0)
+        let rec4kCap = ExportPreflight.recommend(source: src4k, device: warmLowBat)
+        expect(rec4kCap.resolution == "1080p", "recommend caps 4K to 1080p on low battery")
+
+        // 19. Option A smart long-video import policy
+        expect(TimelineRules.evaluateVideoImport(durationSec: 180, fileSizeBytes: 200_000_000) == .allow, "3 min video allowed directly")
+        if case .warnLong = TimelineRules.evaluateVideoImport(durationSec: 750, fileSizeBytes: 200_000_000) {
+            expect(true, "12.5 min video triggers warnLong")
+        } else {
+            expect(false, "12.5 min video triggers warnLong")
+        }
+        if case .warnLong = TimelineRules.evaluateVideoImport(durationSec: 300, fileSizeBytes: 1_500_000_000) {
+            expect(true, "1.5 GB short 4K video triggers warnLong")
+        } else {
+            expect(false, "1.5 GB short 4K video triggers warnLong")
+        }
+        if case .blockExtreme = TimelineRules.evaluateVideoImport(durationSec: 4200, fileSizeBytes: 500_000_000) {
+            expect(true, "70 min video triggers blockExtreme")
+        } else {
+            expect(false, "70 min video triggers blockExtreme")
+        }
+
+        // 20. ProjectTimestampFormatter validation & Recent sorting
+        let utc = TimeZone(secondsFromGMT: 0)!
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = utc
+        func utcMs(_ y: Int, _ m: Int, _ d: Int, _ hh: Int, _ mm: Int, _ ss: Int = 0) -> Int64 {
+            let dt = utcCal.date(from: DateComponents(year: y, month: m, day: d, hour: hh, minute: mm, second: ss))!
+            return Int64(dt.timeIntervalSince1970 * 1000.0)
+        }
+        let nowRef = utcMs(2026, 12, 28, 12, 0, 0)
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: nil, nowEpochMs: nowRef, fallbackLabel: "12m ago", timeZone: utc) == "12m ago", "nil epoch falls back to legacy label")
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: 0, nowEpochMs: nowRef, fallbackLabel: "", timeZone: utc) == "Saved", "zero epoch with empty fallback returns Saved")
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: nowRef + 120_000, nowEpochMs: nowRef, timeZone: utc) == "Just now", "future timestamp clamps to Just now")
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: nowRef - 59_999, nowEpochMs: nowRef, timeZone: utc) == "Just now", "59s ago returns Just now")
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: nowRef - 60_000, nowEpochMs: nowRef, timeZone: utc) == "1m ago", "60s ago returns 1m ago")
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: nowRef - 12 * 60_000, nowEpochMs: nowRef, timeZone: utc) == "12m ago", "12m ago returns 12m ago")
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: nowRef - 5 * 3_600_000, nowEpochMs: nowRef, timeZone: utc) == "5h ago", "5h ago returns 5h ago")
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: utcMs(2026, 12, 28, 2, 0), nowEpochMs: nowRef, timeZone: utc) == "10h ago", "same day 10h ago returns 10h ago")
+        let justAfterMidnight = utcMs(2026, 12, 28, 0, 10)
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: utcMs(2026, 12, 27, 23, 50), nowEpochMs: justAfterMidnight, timeZone: utc) == "20m ago", "20m across midnight stays 20m ago")
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: utcMs(2026, 12, 27, 15, 0), nowEpochMs: nowRef, timeZone: utc) == "Yesterday", "previous calendar day >=6h returns Yesterday")
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: utcMs(2026, 12, 25, 12, 0), nowEpochMs: nowRef, timeZone: utc) == "3d ago", "3 days ago returns 3d ago")
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: utcMs(2026, 12, 10, 12, 0), nowEpochMs: nowRef, timeZone: utc) == "Dec 10", "same year >=7d formats MMM d")
+        expect(ProjectTimestampFormatter.relativeLabel(updatedAtEpochMs: utcMs(2025, 12, 10, 12, 0), nowEpochMs: nowRef, timeZone: utc) == "Dec 10, 2025", "prior year formats MMM d, yyyy")
+
+        let pOld = Project(id: "p-old", name: "Old", aspectRatio: "9:16", width: 1080, height: 1920, tracks: [], clips: [], updatedAtLabel: "Just now", updatedAtEpochMs: nowRef - 3_600_000)
+        let pNew = Project(id: "p-new", name: "New", aspectRatio: "9:16", width: 1080, height: 1920, tracks: [], clips: [], updatedAtLabel: "Just now", updatedAtEpochMs: nowRef - 60_000)
+        let sortedRecent = filterAndSortProjects([pOld, pNew], filter: .all, sortByName: false)
+        expect(sortedRecent.map { $0.id } == ["p-new", "p-old"], "Recent sort orders newest updatedAtEpochMs first")
+
+        // 21. Filter clips & track compatibility + desktop evaluation precedence
+        expect(TimelineRules.isTrackCompatible(clipKind: .filter, trackType: .filter), "filter clip compatible with filter track")
+        expect(!TimelineRules.isTrackCompatible(clipKind: .filter, trackType: .video), "filter clip rejected on video track")
+        expect(!TimelineRules.isTrackCompatible(clipKind: .video, trackType: .filter), "video clip rejected on filter track")
+        expect(TimelineRules.defaultTrackType(for: .filter) == .filter, "default track for filter clip is .filter")
+        let tVid = Track(id: "tv", type: .video, name: "Video", index: 0)
+        let tFltLow = Track(id: "tf1", type: .filter, name: "Filter", index: 1)
+        let tFltTop = Track(id: "tf2", type: .filter, name: "Filter 2", index: 2)
+        let tFltHidden = Track(id: "tf3", type: .filter, name: "Filter 3", index: 3, hidden: true)
+        let tCap = Track(id: "tc", type: .caption, name: "Captions", index: 4)
+        let orderedF = TimelineRules.displayOrder(tracks: [tVid, tFltLow, tCap])
+        expect(orderedF.map { $0.type } == [.caption, .filter, .video], "display order places filter between caption/text and video")
+        let vPlain = Clip(id: "vp", trackId: "tv", mediaAssetId: nil, kind: .video, name: "V", startTimeSec: 0, durationSec: 10, trimStartSec: 0, mediaDurationSec: 10, colorSeedHex: 0)
+        let vOverride = Clip(id: "vo", trackId: "tv", mediaAssetId: nil, kind: .video, name: "VO", startTimeSec: 0, durationSec: 10, trimStartSec: 0, mediaDurationSec: 10, colorSeedHex: 0, filterPreset: "Warm", filterIntensity: 0.6)
+        let fLow = Clip(id: "fl", trackId: "tf1", mediaAssetId: nil, kind: .filter, name: "Cool", startTimeSec: 2, durationSec: 6, trimStartSec: 0, mediaDurationSec: 6, colorSeedHex: 0, filterPreset: "Cool", filterIntensity: 0.8)
+        let fTop = Clip(id: "ft", trackId: "tf2", mediaAssetId: nil, kind: .filter, name: "Cinematic", startTimeSec: 4, durationSec: 3, trimStartSec: 0, mediaDurationSec: 3, colorSeedHex: 0, filterPreset: "Cinematic", filterIntensity: 0.9)
+        let fHid = Clip(id: "fh", trackId: "tf3", mediaAssetId: nil, kind: .filter, name: "B&W", startTimeSec: 0, durationSec: 10, trimStartSec: 0, mediaDurationSec: 10, colorSeedHex: 0, filterPreset: "B&W", filterIntensity: 1.0)
+        let allFTracks = [tVid, tFltLow, tFltTop, tFltHidden]
+        let allFClips = [vPlain, vOverride, fLow, fTop, fHid]
+        expect(TimelineRules.activeFilterClip(tracks: allFTracks, clips: allFClips, at: 1.0) == nil, "no active filter clip outside bounds (hidden skipped)")
+        expect(TimelineRules.activeFilterClip(tracks: allFTracks, clips: allFClips, at: 2.5)?.id == "fl", "lower visible filter clip active at 2.5s")
+        expect(TimelineRules.activeFilterClip(tracks: allFTracks, clips: allFClips, at: 5.0)?.id == "ft", "topmost visible filter clip wins at 5.0s")
+        let effInherited = TimelineRules.effectiveFilter(for: vPlain, tracks: allFTracks, clips: allFClips, at: 5.0)
+        expect(effInherited.preset == "Cinematic" && abs(effInherited.intensity - 0.9) < 0.001, "plain video inherits topmost filter clip")
+        let effOverride = TimelineRules.effectiveFilter(for: vOverride, tracks: allFTracks, clips: allFClips, at: 5.0)
+        expect(effOverride.preset == "Warm" && abs(effOverride.intensity - 0.6) < 0.001, "per-clip filter overrides timeline filter clip")
+        let effNone = TimelineRules.effectiveFilter(for: vPlain, tracks: allFTracks, clips: allFClips, at: 9.0)
+        expect(effNone.preset == "None", "video outside filter clip resolves to None")
+
+        // Export file naming sanitization
+        expect(ExportPreflight.sanitizeExportFileName("My Summer Reel.mp4", fallback: "Fallback") == "My_Summer_Reel", "strips .mp4 extension and normalizes spaces")
+        expect(ExportPreflight.sanitizeExportFileName("../evil/path:*?\"<>|.mov", fallback: "Fallback") == "evil_path", "strips traversal separators and illegal filename chars")
+        expect(ExportPreflight.sanitizeExportFileName("   ", fallback: "Holiday Edit!") == "Holiday_Edit", "empty custom name falls back to sanitized project name")
+        expect(ExportPreflight.sanitizeExportFileName("", fallback: "???") == "Clypra_Export", "blank custom and fallback produce Clypra_Export")
+        expect(ExportPreflight.sanitizeExportFileName(String(repeating: "a", count: 80), fallback: "Fallback").count == 60, "caps sanitized filename at 60 characters")
+
+        // AppUpdateManager semver & strict platform manifest filtering
+        expect(AppUpdateManager.compareSemver("0.2.0", "0.1.9") > 0, "semver 0.2.0 > 0.1.9")
+        expect(AppUpdateManager.compareSemver("v1.0.0", "1.0.0") == 0, "semver ignores v prefix")
+        expect(AppUpdateManager.compareSemver("0.1.0", "0.2.0") < 0, "semver 0.1.0 < 0.2.0")
+        let desktopOnlyManifest = #"{"version":"1.9.4","platforms":{"darwin-aarch64":{"url":"https://example.com/mac.dmg"}}}"#.data(using: .utf8)!
+        expect(AppUpdateManager.parseManifest(data: desktopOnlyManifest, platform: "ios", localVersion: "0.1.0") == nil, "desktop-only manifest ignored on iOS")
+        let iosManifest = #"{"version":"0.2.0","platforms":{"ios":{"storeUrl":"https://apps.apple.com/app/clypra","notes":"Bug fixes"}}}"#.data(using: .utf8)!
+        expect(AppUpdateManager.parseManifest(data: iosManifest, platform: "ios", localVersion: "0.1.0")?.version == "0.2.0", "valid iOS manifest parsed")
+        let insecureManifest = #"{"version":"0.2.0","platforms":{"ios":{"storeUrl":"http://insecure.example.com/app"}}}"#.data(using: .utf8)!
+        expect(AppUpdateManager.parseManifest(data: insecureManifest, platform: "ios", localVersion: "0.1.0") == nil, "rejects non-HTTPS update URL")
+
+        // Real storage metrics, formatting, LRU eviction & PersistedAppState v3 migration
+        let rm = computeRealStorageMetrics(
+            draftsAndMediaBytes: 10 * 1024 * 1024,
+            cacheBytes: 5 * 1024 * 1024,
+            proxyBytes: 5 * 1024 * 1024,
+            exportsBytes: 20 * 1024 * 1024
+        )
+        expectNear(rm.totalMb, 40.0, 0.01, "computeRealStorageMetrics sums exact bytes into MB")
+        expectNear(rm.exportsFraction, 0.5, 0.01, "exports fraction matches 20/40 MB")
+        expect(formatStorageSize(0) == "0 KB", "formats 0 bytes as 0 KB")
+        expect(formatStorageSize(2_621_440) == "2.5 MB", "formats 2.5 MiB cleanly")
+        expect(formatStorageSize(2 * 1024 * 1024 * 1024) == "2.00 GB", "formats 2 GiB cleanly")
+        let rmEmpty = computeRealStorageMetrics(draftsAndMediaBytes: 0, cacheBytes: 0, proxyBytes: 0, exportsBytes: 0)
+        expectNear(rmEmpty.totalMb, 0.0, 0.001, "empty storage reports exact 0 MB (not fake 0.1)")
+
+        // LRU eviction removes 0-byte, stale .tmp, and oldest files to fit budget
+        let lruTmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("clypra-lru-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: lruTmpDir, withIntermediateDirectories: true)
+        let oldFile = lruTmpDir.appendingPathComponent("old.bin")
+        let newFile = lruTmpDir.appendingPathComponent("new.bin")
+        let zeroFile = lruTmpDir.appendingPathComponent("zero.bin")
+        let staleTmp = lruTmpDir.appendingPathComponent("orphan.tmp")
+        try? Data(repeating: 1, count: 600).write(to: oldFile)
+        try? Data(repeating: 2, count: 600).write(to: newFile)
+        try? Data().write(to: zeroFile)
+        try? Data(repeating: 3, count: 100).write(to: staleTmp)
+        let oldDate = Date(timeIntervalSinceNow: -7200)
+        try? FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldFile.path)
+        try? FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: staleTmp.path)
+        let lruRemoved = UnifiedMobileCache.evictDirectoryLru(at: lruTmpDir, budgetBytes: 800, staleTempCutoff: Date(timeIntervalSinceNow: -3600))
+        expect(lruRemoved == 3, "LRU evicts zero-byte, stale tmp, and oldest file", "got \(lruRemoved)")
+        expect(!FileManager.default.fileExists(atPath: oldFile.path), "oldest file evicted")
+        expect(FileManager.default.fileExists(atPath: newFile.path), "newest file preserved")
+        try? FileManager.default.removeItem(at: lruTmpDir)
+
+        // PersistedAppState v3 round-trip & legacy v2 default migration
+        let legacyJson = #"{"version":2,"darkTheme":false,"defaultAspect":"16:9","defaultFps":60,"previewQuality":"Med","proxyEditingEnabled":true,"autoSaveEnabled":true,"projects":[]}"#.data(using: .utf8)!
+        let decodedLegacy = try? JSONDecoder().decode(PersistedAppState.self, from: legacyJson)
+        expect(decodedLegacy != nil && (decodedLegacy?.magneticSnapEnabled ?? true) && (decodedLegacy?.isOnline ?? true), "v2 state migrates missing settings with safe defaults")
+        let v3State = PersistedAppState(darkTheme: true, defaultAspect: "9:16", defaultFps: 30, previewQuality: "High", proxyEditingEnabled: false, autoSaveEnabled: true, projects: [], magneticSnapEnabled: false, hapticsEnabled: false, reduceMotion: true, isOnline: false, themeTransitionStyle: "horizonSweep")
+        if let encoded = try? JSONEncoder().encode(v3State), let decoded = try? JSONDecoder().decode(PersistedAppState.self, from: encoded) {
+            expect(decoded.magneticSnapEnabled == false && decoded.hapticsEnabled == false && decoded.reduceMotion == true && decoded.isOnline == false && decoded.themeTransitionStyle == "horizonSweep", "v3 PersistedAppState round-trips all 5 settings")
+        } else {
+            expect(false, "v3 PersistedAppState round-trip encode/decode")
+        }
+
+        // Atomic rolling .bak backup + corruption recovery
+        let bakTmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("clypra-bak-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: bakTmpDir, withIntermediateDirectories: true)
+        let primaryURL = bakTmpDir.appendingPathComponent("state.json")
+        let backupURL = bakTmpDir.appendingPathComponent("state.json.bak")
+        try? ProjectPersistence.writeAtomicWithBackup(Data("{\"version\":3,\"ok\":true}".utf8), to: primaryURL, backup: backupURL)
+        try? ProjectPersistence.writeAtomicWithBackup(Data("{corrupt-json".utf8), to: primaryURL, backup: backupURL)
+        let recovered = ProjectPersistence.readWithBackupFallback(from: primaryURL, backup: backupURL) { data in
+            try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
+        expect(recovered?.recoveredFromBackup == true && (recovered?.value["version"] as? Int) == 3, "ProjectPersistence recovers from .bak when primary JSON is corrupt")
+        try? FileManager.default.removeItem(at: bakTmpDir)
+
+        // DiagnosticsExporter privacy scrubbing
+        let diag = DiagnosticsExporter.buildReport(
+            appVersion: "0.1.0",
+            platformLabel: "iOS 18.6",
+            deviceLabel: "iPhone",
+            projectCount: 2,
+            storageTotalLabel: "1.2 GB",
+            cacheLabel: "40 MB",
+            proxiesLabel: "0 KB",
+            exportsLabel: "1.1 GB",
+            magneticSnap: true,
+            proxyEditing: false,
+            autoSave: true,
+            isOnline: true,
+            notes: "Failed /var/mobile/secret.mp4 for alice@example.com Bearer eyJhbGciOiJIUzI1NiJ9.abcdef"
+        )
+        expect(!diag.contains("/var/mobile/secret.mp4") && !diag.contains("alice@example.com") && !diag.contains("eyJhbGciOiJIUzI1NiJ9"), "iOS DiagnosticsExporter scrubs paths, emails, and tokens")
+        expect(diag.contains("<path>") && diag.contains("<email>") && diag.contains("<redacted>"), "iOS DiagnosticsExporter inserts safe placeholders")
+
+        // Shared golden vectors from mobile/shared/fixtures/export-preflight.json
+        let goldenURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("mobile/shared/fixtures/export-preflight.json")
+        if let goldenData = try? Data(contentsOf: goldenURL),
+           let root = try? JSONSerialization.jsonObject(with: goldenData) as? [String: Any] {
+            if let bitrates = root["bitrateCases"] as? [[String: Any]] {
+                for c in bitrates {
+                    let res = c["resolution"] as? String ?? "1080p"
+                    let fps = c["fps"] as? Int ?? 30
+                    let quality = c["quality"] as? String ?? "High"
+                    let codec = c["codec"] as? String ?? "h264"
+                    let expectedMbps = c["expectedMbps"] as? Double ?? 0
+                    let actual = ExportPreflight.targetVideoBitrateMbps(config: ExportConfig(resolution: res, fps: fps, quality: quality, codec: codec))
+                    expectNear(actual, expectedMbps, 0.01, "golden bitrate \(res) \(fps) \(quality) \(codec)")
+                }
+            }
+            if let sanitizeCases = root["sanitizeFilenameCases"] as? [[String: Any]] {
+                for c in sanitizeCases {
+                    let raw = c["raw"] as? String ?? ""
+                    let expected = c["expected"] as? String ?? ""
+                    expect(ExportPreflight.sanitizeExportFileName(raw) == expected, "golden sanitize '\(raw)' == '\(expected)'")
+                }
+            }
+        } else {
+            expect(false, "loaded mobile/shared/fixtures/export-preflight.json")
+        }
+
+        print("iOS Unit Tests: \(passed) passed, \(failed) failed")
+        if failed > 0 { exit(1) }
+    }
+}

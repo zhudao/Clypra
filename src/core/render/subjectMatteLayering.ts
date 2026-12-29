@@ -17,6 +17,48 @@ export interface SubjectMatteResolution {
     | "source-unavailable";
 }
 
+export type SubjectMattePreviewSource =
+  | "baked-clymatte"
+  | "awaiting-baked-matte"
+  | "live-segmentation-fallback";
+
+export const BAKED_BODY_EFFECT_RENDERERS = new Set([
+  "body_outline",
+  "body_glow",
+  "body_segmentation_glow",
+  "body_particles",
+  "body_cutout",
+  "subject_cutout",
+]);
+
+export function normalizeBodyEffectRenderer(rendererOrId: string | undefined): string {
+  return String(rendererOrId ?? "")
+    .replace(/^fx-/, "")
+    .replace(/-/g, "_")
+    .toLowerCase();
+}
+
+export function isBakedBodyEffectRenderer(rendererOrId: string | undefined): boolean {
+  return BAKED_BODY_EFFECT_RENDERERS.has(normalizeBodyEffectRenderer(rendererOrId));
+}
+
+export function isUsableSubjectMatteStatus(status: unknown): boolean {
+  return status === "ready" || status === "legacy";
+}
+
+/**
+ * Keep the text-behind-subject preview contract explicit at the render
+ * boundary. Only non-text body effects may use the live worker fallback.
+ */
+export function resolveSubjectMattePreviewSource(options: {
+  requiresBakedMatte: boolean;
+  hasBakedArtifact: boolean;
+}): SubjectMattePreviewSource {
+  if (options.hasBakedArtifact) return "baked-clymatte";
+  if (options.requiresBakedMatte) return "awaiting-baked-matte";
+  return "live-segmentation-fallback";
+}
+
 export interface SubjectMatteSourceCandidate {
   clipId: string;
   layerId: string;
@@ -89,7 +131,7 @@ export function isBehindSubjectEffectivelyActive(options: {
   matteArtifact?: { status?: unknown } | null;
 }): boolean {
   return Boolean(
-    options.behindSubject && options.matteArtifact?.status === "ready",
+    options.behindSubject && isUsableSubjectMatteStatus(options.matteArtifact?.status),
   );
 }
 

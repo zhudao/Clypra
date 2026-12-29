@@ -1,7 +1,7 @@
 /**
  * Export Dialog
  *
- * Premium export modal with multi-phase UX:
+ * Export dialog with multi-phase UX:
  *   Configure → Exporting → Complete → Error
  *
  * Features:
@@ -18,7 +18,11 @@
  * Uses theme-aware styling (respects user's color theme).
  */
 
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import {
+  computeMaxSourceShortSide,
+  evaluateDesktopExportQuality,
+} from "@/lib/export/exportRecommendation";
 import {
   AlertCircle,
   Film,
@@ -46,6 +50,7 @@ import type {
   MissingAudioAsset,
   MissingImageAsset,
   MissingTextEffect,
+  MissingSubjectMatte,
 } from "@/lib/export/exportPreflight";
 
 // Import extracted components
@@ -183,6 +188,9 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const [blockedAudioAssets, setBlockedAudioAssets] = useState<
     MissingAudioAsset[]
   >([]);
+  const [blockedSubjectMattes, setBlockedSubjectMattes] = useState<
+    MissingSubjectMatte[]
+  >([]);
   const [ffmpegAvailable, setFfmpegAvailable] = useState<boolean | null>(null);
   const [ffmpegVersion, setFfmpegVersion] = useState<string>("");
   const [selectedPlatformId, setSelectedPlatformId] = useState<string | null>(
@@ -271,6 +279,15 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
   const exportFrameRate = selectedPlatform
     ? selectedPlatform.frameRate
     : (project?.frameRate ?? 30);
+
+  const exportQualityAdvice = useMemo(() => {
+    const sourceShortSide = computeMaxSourceShortSide(mediaAssets);
+    return evaluateDesktopExportQuality(
+      sourceShortSide,
+      exportWidth,
+      exportHeight,
+    );
+  }, [mediaAssets, exportWidth, exportHeight]);
 
   // ─── Component Lifecycle & Unmount Teardown ────────────────────────
   useEffect(() => {
@@ -711,6 +728,7 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
           setBlockedEffects(err.missingEffects || []);
           setBlockedImageAssets(err.missingImageAssets || []);
           setBlockedAudioAssets(err.missingAudioAssets || []);
+          setBlockedSubjectMattes(err.missingSubjectMattes || []);
           safeSetPhase("blocked-missing-effects");
           return;
         }
@@ -965,9 +983,16 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
 
                 {/* Export Details */}
                 <section>
-                  <h3 className="text-[10px] font-semibold uppercase tracking-wider text-text-muted mb-2.5">
-                    {t("export.settings")}
-                  </h3>
+                  <div className="flex items-center justify-between gap-2 mb-2.5">
+                    <h3 className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">
+                      {t("export.settings")}
+                    </h3>
+                    {exportQualityAdvice.isBestMatch && (
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-400 border border-emerald-500/25">
+                        {t("export.recommendation.bestMatch")}
+                      </span>
+                    )}
+                  </div>
                   <div className="rounded-lg border border-border/40 bg-surface-raised/40 p-3 space-y-0.5">
                     <DetailRow
                       label="Resolution"
@@ -997,6 +1022,29 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                       icon={HardDrive}
                     />
                   </div>
+                  {exportQualityAdvice.isUpscale &&
+                    exportQualityAdvice.sourceTier && (
+                      <div
+                        role="status"
+                        className="mt-2.5 flex items-start gap-2.5 p-2.5 rounded-lg border border-amber-500/25 bg-amber-500/8 text-[11px]"
+                      >
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <p className="font-semibold text-amber-400">
+                            {t("export.recommendation.upscaleTitle", {
+                              source: exportQualityAdvice.sourceTier,
+                              target: exportQualityAdvice.targetTier,
+                            })}
+                          </p>
+                          <p className="text-text-muted mt-0.5 leading-snug">
+                            {t("export.recommendation.upscaleBody", {
+                              source: exportQualityAdvice.sourceTier,
+                              target: exportQualityAdvice.targetTier,
+                            })}
+                          </p>
+                        </div>
+                      </div>
+                    )}
                 </section>
 
                 {/* Social Platform Delivery Targets (B2) */}
@@ -1537,6 +1585,19 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({
                       </span>
                       <span className="text-amber-400 font-mono text-[10px]">
                         audio: {item.assetId}
+                      </span>
+                    </div>
+                  ))}
+                  {blockedSubjectMattes.map((item) => (
+                    <div
+                      key={`${item.clipId}-${item.sourceClipId}-${item.reason}`}
+                      className="flex justify-between items-center text-text-primary"
+                    >
+                      <span className="font-medium truncate max-w-[240px]">
+                        "{item.clipName}"
+                      </span>
+                      <span className="text-amber-400 font-mono text-[10px]">
+                        matte: {item.reason === "range-not-covered" ? "not baked for export range" : item.reason}
                       </span>
                     </div>
                   ))}

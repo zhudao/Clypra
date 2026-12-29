@@ -24,6 +24,102 @@ describe("Export Preflight Dependency Verification (§1.2 Architecture Contract)
     const result = await verifyExportDependencies(clips, { isOnline: false });
     expect(result.ready).toBe(true);
     expect(result.missingEffects).toHaveLength(0);
+    expect(result.missingSubjectMattes).toHaveLength(0);
+  });
+
+  it("blocks a partially baked text-behind-subject range before export", async () => {
+    const result = await verifyExportDependencies([
+      {
+        id: "video-1",
+        kind: "video",
+        startTime: 0,
+        duration: 10,
+        trimIn: 0,
+        trimOut: 10,
+      } as any,
+      {
+        id: "text-1",
+        kind: "text",
+        text: "Behind",
+        startTime: 2,
+        duration: 3,
+        trimIn: 0,
+        trimOut: 3,
+        behindSubject: true,
+        subjectMatteSourceClipId: "video-1",
+        subjectMatteArtifact: {
+          status: "ready",
+          startUs: 0,
+          endUs: 2_000_000,
+        },
+      } as any,
+    ], { isOnline: true });
+
+    expect(result.ready).toBe(false);
+    expect(result.missingSubjectMattes).toEqual([
+      expect.objectContaining({
+        clipId: "text-1",
+        sourceClipId: "video-1",
+        reason: "range-not-covered",
+        neededStartUs: 2_000_000,
+        neededEndUs: 5_000_000,
+        bakedStartUs: 0,
+        bakedEndUs: 2_000_000,
+      }),
+    ]);
+  });
+
+  it("blocks unbaked and partially baked body_outline/body_glow/body_segmentation_glow/body_particles before export", async () => {
+    for (const renderer of ["body_outline", "body_glow", "body_segmentation_glow", "body_particles"]) {
+      const missing = await verifyExportDependencies([
+        {
+          id: `clip-${renderer}`,
+          kind: "video",
+          name: renderer,
+          startTime: 0,
+          duration: 5,
+          trimIn: 0,
+          trimOut: 5,
+          effects: [{ effectId: `fx-${renderer}`, renderer, params: {} }],
+        } as any,
+      ], { isOnline: true });
+      expect(missing.ready).toBe(false);
+      expect(missing.missingSubjectMattes).toEqual([
+        expect.objectContaining({
+          clipId: `clip-${renderer}`,
+          reason: "missing-artifact",
+        }),
+      ]);
+
+      const partial = await verifyExportDependencies([
+        {
+          id: `clip-${renderer}-partial`,
+          kind: "video",
+          name: renderer,
+          startTime: 1,
+          duration: 4,
+          trimIn: 0,
+          trimOut: 4,
+          effects: [{
+            effectId: `fx-${renderer}`,
+            renderer,
+            params: {
+              matteSourceClipId: `clip-${renderer}-partial`,
+              matteArtifact: { status: "ready", startUs: 0, endUs: 2_000_000 },
+            },
+          }],
+        } as any,
+      ], { isOnline: true });
+      expect(partial.ready).toBe(false);
+      expect(partial.missingSubjectMattes).toEqual([
+        expect.objectContaining({
+          clipId: `clip-${renderer}-partial`,
+          reason: "range-not-covered",
+        }),
+      ]);
+      const error = new ExportBlockedError([], [], [], missing.missingSubjectMattes);
+      expect(error.message).toMatch(/Bake the required subject matte range/i);
+    }
   });
 
   it("permits export when online even if effect is not yet cached locally", async () => {

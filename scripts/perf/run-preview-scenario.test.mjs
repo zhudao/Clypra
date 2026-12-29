@@ -7,6 +7,7 @@ import {
   buildDefaultScenario,
   buildScenarioPreset,
   canonicalize,
+  resolveScenarioMediaPaths,
   scenarioHash,
   validateManifestProvenance,
   validateProjectMediaInputs,
@@ -20,9 +21,50 @@ test("scenario canonicalization is independent of object key order", () => {
   assert.equal(JSON.stringify(canonicalize(left)), JSON.stringify(canonicalize(right)));
 });
 
+test("scenario hash matches the Rust serde wire form for false defaults", () => {
+  const scenario = {
+    schemaVersion: 1,
+    scenarioId: "preview-v1",
+    scenarioHash: "",
+    actions: [{ kind: "play", durationMs: 1 }],
+    closeAfterRun: false,
+  };
+  assert.equal(scenarioHash(scenario), "363bce06674e8ff70eb4332cc6780e634668767183c93913439c70bdd5c04c3d");
+});
+
 test("scenario validation rejects an unbounded or unknown action", () => {
   assert.throws(() => validateScenario({ schemaVersion: 1, scenarioId: "x", actions: [{ kind: "unknown" }] }));
   assert.throws(() => validateScenario({ schemaVersion: 1, scenarioId: "x", actions: [{ kind: "scrubSweep", startFrame: 1, endFrame: 1, steps: 2 }] }));
+});
+
+test("subject matte bake action requires a bake request", () => {
+  assert.throws(() => validateScenario({
+    schemaVersion: 1,
+    scenarioId: "bake-gate",
+    actions: [{ kind: "subjectMatteBake", durationMs: 100 }],
+  }));
+  assert.doesNotThrow(() => validateScenario({
+    schemaVersion: 1,
+    scenarioId: "bake-gate",
+    actions: [{
+      kind: "subjectMatteBake",
+      durationMs: 100,
+      subjectMatteBake: { jobId: "job", clipId: "clip", videoPath: "/private/clip.mp4" },
+    }],
+  }));
+});
+
+test("subject matte bake paths are resolved from the validated media input", () => {
+  const scenario = {
+    schemaVersion: 1,
+    scenarioId: "bake-gate",
+    actions: [{
+      kind: "subjectMatteBake",
+      subjectMatteBake: { jobId: "job", clipId: "clip", videoPath: "tests/fixtures/clip.mp4" },
+    }],
+  };
+  const resolved = resolveScenarioMediaPaths(scenario, "/private/fixtures/clip.mp4");
+  assert.equal(resolved.actions[0].subjectMatteBake.videoPath, "/private/fixtures/clip.mp4");
 });
 
 test("default scenario includes the fixed multi-workload matrix", () => {

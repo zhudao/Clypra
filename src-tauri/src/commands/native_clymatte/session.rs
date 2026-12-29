@@ -5,7 +5,7 @@ use tokio::sync::Mutex;
 use crate::clymatte::{ClymatteReader, MattePrefetcher};
 use crate::wgpu_compositor::NativePreviewSession;
 
-use super::paths::{resolve_matte_path, validate_custom_matte_path};
+use super::paths::{model_signature_matches, resolve_matte_path, validate_custom_matte_path};
 use super::types::ClymatteStatus;
 
 /// Check whether a valid, non-corrupted `.clymatte` file exists on disk for the clip.
@@ -14,6 +14,7 @@ pub async fn clymatte_check_status(
     app: AppHandle,
     clip_id: String,
     clip_hash: Option<String>,
+    model_signature: Option<String>,
 ) -> Result<ClymatteStatus, String> {
     let path = resolve_matte_path(&app, &clip_id, clip_hash.as_deref())?;
     if !path.exists() {
@@ -32,6 +33,22 @@ pub async fn clymatte_check_status(
     match ClymatteReader::open(&path) {
         Ok(reader) => {
             let file_size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if !model_signature_matches(&reader.header.model_signature, model_signature.as_deref()) {
+                log::info!(
+                    "[Clymatte] Ignoring stale artifact for clip '{}': model identity mismatch",
+                    clip_id
+                );
+                return Ok(ClymatteStatus {
+                    exists: false,
+                    path: Some(path.to_string_lossy().into_owned()),
+                    frame_count: 0,
+                    width: 0,
+                    height: 0,
+                    fps_num: 0,
+                    fps_den: 0,
+                    file_size_bytes,
+                });
+            }
             Ok(ClymatteStatus {
                 exists: true,
                 path: Some(path.to_string_lossy().into_owned()),
@@ -70,6 +87,7 @@ pub async fn clymatte_register_active_matte(
     clip_id: String,
     file_path: Option<String>,
     clip_hash: Option<String>,
+    model_signature: Option<String>,
 ) -> Result<ClymatteStatus, String> {
     let path = if let Some(custom_path) = file_path {
         validate_custom_matte_path(&app, &custom_path)?
@@ -84,6 +102,9 @@ pub async fn clymatte_register_active_matte(
     let reader = Arc::new(
         ClymatteReader::open(&path).map_err(|e| format!("Failed to open .clymatte file: {e}"))?,
     );
+    if !model_signature_matches(&reader.header.model_signature, model_signature.as_deref()) {
+        return Err("Matte artifact model identity is stale; rebuild required".to_string());
+    }
     let status = ClymatteStatus {
         exists: true,
         path: Some(path.to_string_lossy().into_owned()),
@@ -224,4 +245,33 @@ pub async fn clymatte_unregister_active_matte(
         );
     }
     Ok(())
+}
+
+/// Remove only the explicitly requested clip's cached matte. This is used by
+/// the perf-driver to guarantee that each bake arm measures a fresh artifact;
+/// it never performs broad cache cleanup.
+pub(crate) async fn clymatte_clear_artifact_for_perf(
+    app: AppHandle,
+    clip_id: String,
+) -> Result<serde_json::Value, String> {
+    if let Some(session_state) = app.try_state::<Arc<Mutex<NativePreviewSession>>>() {
+        let mut session = session_state.lock().await;
+        session.unregister_matte_prefetcher(&clip_id);
+    }
+    let path = resolve_matte_path(&app, &clip_id, None)?;
+    let partial_path = path.with_extension("clymatte.partial");
+    let journal_path = partial_path.with_file_name(
+        format!(
+            "{}.journal",
+            partial_path.file_name().and_then(|name| name.to_str()).unwrap_or("clymatte.partial")
+        ),
+    );
+    let removed = [path, partial_path, journal_path]
+        .into_iter()
+        .filter(|candidate| candidate.exists())
+        .map(|candidate| std::fs::remove_file(candidate).map(|_| 1usize).map_err(|error| error.to_string()))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .sum::<usize>();
+    Ok(serde_json::json!({ "clipId": clip_id, "removedFiles": removed }))
 }

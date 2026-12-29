@@ -16,6 +16,37 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SequentialDecodeFailure {
+    pub kind: &'static str,
+    pub subkind: &'static str,
+    pub status_code: Option<i32>,
+    pub stage: &'static str,
+    pub pts: Option<i64>,
+    pub decoder: &'static str,
+}
+
+fn classify_sequential_error(error: &str) -> &'static str {
+    if error.contains("HW frame transfer") {
+        "hardware_transfer"
+    } else if error.contains("invalid dimensions") || error.contains("pixel format") {
+        "invalid_frame"
+    } else if error.contains("scale") || error.contains("RGBA") {
+        "pixel_conversion"
+    } else {
+        "decode_error"
+    }
+}
+
+fn parse_status_code(error: &str) -> Option<i32> {
+    let marker = "ret=";
+    let start = error.find(marker)? + marker.len();
+    let value = error[start..]
+        .split(|character: char| !character.is_ascii_digit() && character != '-')
+        .next()?;
+    value.parse().ok()
+}
+
 pub mod geometry;
 pub mod metadata;
 pub mod pixel_ops;
@@ -556,6 +587,13 @@ fn playback_catchup_exceeded(
         && target_pts - current_pts > window_pts
 }
 
+/// Canonical frame-selection acceptance rule shared by scrub, playback,
+/// export, and sequential bake.
+#[inline]
+pub(crate) fn canonical_frame_accepted(frame_ts: f64, requested_ts: f64) -> bool {
+    frame_ts >= requested_ts - (1.0 / 60.0)
+}
+
 /// Choose FFmpeg's `AVCodecContext::skip_frame` mode for a decode request.
 ///
 /// During high-speed forward shuttle (`is_playback && allow_keyframe_approx && !is_backward`),
@@ -626,6 +664,25 @@ impl DecoderState {
         }
         self.last_requested_pts = target_pts;
     }
+}
+
+/// The legacy RGBA bake path may receive a decoded PTS a fraction of a frame
+/// ahead of the requested timestamp. Treat that bounded backward delta as
+/// sequential rather than seeking back to a keyframe. Larger backward jumps
+/// still seek so paused scrubbing and explicit timeline seeks remain exact.
+pub(crate) fn should_seek_scaled_frame(
+    current_pts: i64,
+    target_pts: i64,
+    pts_tolerance: i64,
+    sequential_window: i64,
+) -> bool {
+    if current_pts < 0 {
+        return true;
+    }
+    if target_pts <= current_pts {
+        return current_pts.saturating_sub(target_pts) > pts_tolerance;
+    }
+    target_pts.saturating_sub(current_pts) > sequential_window
 }
 
 #[cfg(target_os = "macos")]
@@ -703,6 +760,26 @@ pub struct VideoDecoder {
     /// Accumulated microsecond duration spent demuxing packets from container I/O during the last decode request.
     last_demux_us: u32,
     last_decode_activity: DecodeActivity,
+    /// Reason the most recent scaled decode request sought, if it sought.
+    /// This is bake diagnostics only; it does not alter decode semantics.
+    last_scaled_seek_reason: &'static str,
+    /// Forward-only reader state owned by background matte bakes.
+    sequential_reader_active: bool,
+    sequential_reader_started: bool,
+    sequential_reader_needs_rewind: bool,
+    sequential_reader_cursor_pts: i64,
+    sequential_reader_initial_seek: bool,
+    /// Frames returned after the first frame from a packet must be retained;
+    /// FFmpeg can emit multiple presentation frames for one packet.
+    sequential_pending_frames: VecDeque<ffmpeg::frame::Video>,
+    /// Most recent decoded frame returned by `next_frame_at_or_after`, keyed
+    /// by requested `(out_width, out_height)`. Allows constant-cadence bake
+    /// loops (e.g. 30 fps requests over a 25 fps source) to reuse the current
+    /// presentation frame whenever `sequential_reader_cursor_pts >= target_pts`
+    /// instead of advancing past it or triggering a backward seek.
+    last_sequential_frame: Option<(Vec<u8>, u32, u32, u32, u32)>,
+    sequential_failure: Option<SequentialDecodeFailure>,
+    backward_seek_samples: Vec<(i64, i64, i64)>,
     transfer_site: crate::engine::benchmark::types::HwframeTransferSite,
     /// Debug-only A/B switch. The default preserves the safe dirty recovery;
     /// disabling it is intentionally observable in the session header.
@@ -751,6 +828,348 @@ impl VideoDecoder {
 
     pub fn last_demux_us(&self) -> u32 {
         self.last_demux_us
+    }
+
+    pub fn last_scaled_seek_reason(&self) -> &'static str {
+        self.last_scaled_seek_reason
+    }
+
+    /// Start the isolated bake reader. This performs one cold-start seek and
+    /// then consumes presentation frames through `next_frame`.
+    pub fn begin_sequential_reader(&mut self, timestamp_secs: f64) -> Result<(), String> {
+        let ts = self.clamp_timestamp(timestamp_secs);
+        let target_pts = (ts * self.time_base.1 as f64 / self.time_base.0 as f64) as i64;
+        let did_seek = target_pts > 0 || self.sequential_reader_needs_rewind;
+        if did_seek {
+            unsafe {
+                let ret = ffmpeg::ffi::av_seek_frame(
+                    self.input_ctx.as_mut_ptr(),
+                    self.stream_index as i32,
+                    target_pts,
+                    ffmpeg::ffi::AVSEEK_FLAG_BACKWARD,
+                );
+                if ret < 0 {
+                    return Err(format!("Sequential reader seek failed at {ts}s"));
+                }
+            }
+        }
+        self.decoder.flush();
+        self.state.current_pts = -1;
+        self.state.gop_start_pts = target_pts;
+        self.sequential_reader_active = true;
+        self.sequential_reader_started = true;
+        self.sequential_reader_needs_rewind = false;
+        self.sequential_reader_cursor_pts = -1;
+        self.sequential_reader_initial_seek = did_seek;
+        self.sequential_pending_frames.clear();
+        self.last_sequential_frame = None;
+        self.sequential_failure = None;
+        self.last_decode_activity = DecodeActivity {
+            seek_count: u32::from(did_seek),
+            served_from: ServedFrom::DecodedInRequest,
+            ..DecodeActivity::default()
+        };
+        self.last_scaled_seek_reason = if did_seek {
+            "cold_start_or_dirty"
+        } else {
+            "none"
+        };
+        Ok(())
+    }
+
+    /// Resume after an explicit interruption. This is the only post-start
+    /// operation that may seek in the forward-only bake path.
+    pub fn resume_sequential_reader(&mut self) -> Result<(), String> {
+        let timestamp_secs = if self.sequential_reader_cursor_pts >= 0 {
+            self.sequential_reader_cursor_pts as f64 * self.time_base.0 as f64
+                / self.time_base.1 as f64
+        } else {
+            0.0
+        };
+        self.begin_sequential_reader(timestamp_secs)
+    }
+
+    /// Return the next presentation frame without a timestamp lookup.
+    pub fn next_frame(
+        &mut self,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+        if !self.sequential_reader_active || !self.sequential_reader_started {
+            self.begin_sequential_reader(0.0)?;
+        }
+
+        let mut selected = self.sequential_pending_frames.pop_front();
+        if selected.is_none() {
+            let decoder_backend = self.decoder_backend_name();
+            'packet_loop: for (stream, packet) in self.input_ctx.packets() {
+                if stream.index() != self.stream_index {
+                    continue;
+                }
+                if let Err(error) = self.decoder.send_packet(&packet) {
+                    let status_code = i32::from(error);
+                    self.sequential_failure = Some(SequentialDecodeFailure {
+                        kind: "decoder",
+                        subkind: "send_packet",
+                        status_code: Some(status_code),
+                        stage: "decode",
+                        pts: Some(self.sequential_reader_cursor_pts),
+                        decoder: decoder_backend,
+                    });
+                    continue;
+                }
+                let mut frame = ffmpeg::frame::Video::empty();
+                while self.decoder.receive_frame(&mut frame).is_ok() {
+                    // Preserve every frame returned by this packet. Dropping
+                    // frames here makes a sequential reader reach EOF early.
+                    // Move `frame` directly instead of calling `frame.clone()`:
+                    // ffmpeg-next's `Video::clone()` allocates a fresh frame via
+                    // `av_frame_get_buffer` and calls `av_frame_copy`, which
+                    // strips hardware surfaces (`hw_frames_ctx` / CVPixelBuffer)
+                    // and makes `av_hwframe_transfer_data` fail with EINVAL (-22).
+                    if selected.is_none() {
+                        selected = Some(frame);
+                    } else {
+                        self.sequential_pending_frames.push_back(frame);
+                    }
+                    frame = ffmpeg::frame::Video::empty();
+                }
+                if selected.is_some() {
+                    break 'packet_loop;
+                }
+            }
+
+            // Encoders with B-frames can hold the final presentation frames
+            // until EOF is signalled. Drain that delayed output before
+            // declaring the sequential reader exhausted.
+            if selected.is_none() && self.decoder.send_eof().is_ok() {
+                let mut frame = ffmpeg::frame::Video::empty();
+                while self.decoder.receive_frame(&mut frame).is_ok() {
+                    if selected.is_none() {
+                        selected = Some(frame);
+                    } else {
+                        self.sequential_pending_frames.push_back(frame);
+                    }
+                    frame = ffmpeg::frame::Video::empty();
+                }
+            }
+        }
+
+        if let Some(frame) = selected.as_ref() {
+            let was_cold = self.sequential_reader_cursor_pts < 0;
+            let counted_seek = was_cold && self.sequential_reader_initial_seek;
+            let pts = frame.pts().unwrap_or(self.sequential_reader_cursor_pts.max(0));
+            self.sequential_reader_cursor_pts = pts;
+            self.sequential_reader_initial_seek = false;
+            self.state.current_pts = pts;
+            self.last_decode_activity = DecodeActivity {
+                seek_count: u32::from(counted_seek),
+                frames_decoded: 1,
+                served_from: ServedFrom::DecodedInRequest,
+                ..DecodeActivity::default()
+            };
+        }
+
+        let Some(frame) = selected else {
+            self.sequential_reader_active = false;
+            self.sequential_reader_needs_rewind = true;
+            if self.sequential_failure.is_none() {
+                self.sequential_failure = Some(SequentialDecodeFailure {
+                    kind: "decoder",
+                    subkind: "eof_before_frame",
+                    status_code: Some(ffmpeg::ffi::AVERROR_EOF),
+                    stage: "decode",
+                    pts: Some(self.sequential_reader_cursor_pts),
+                    decoder: self.decoder_backend_name(),
+                });
+            }
+            return Ok(None);
+        };
+        let hardware_download_started = std::time::Instant::now();
+        let cpu_frame = match self.to_cpu_frame(frame) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.sequential_failure = Some(SequentialDecodeFailure {
+                    kind: "decoder",
+                    subkind: classify_sequential_error(&error),
+                    status_code: parse_status_code(&error),
+                    stage: if error.contains("transfer") {
+                        "readback"
+                    } else {
+                        "convert"
+                    },
+                    pts: Some(self.sequential_reader_cursor_pts),
+                    decoder: self.decoder_backend_name(),
+                });
+                return Err(error);
+            }
+        };
+        if self.stream_metadata.is_hardware_accelerated {
+            self.last_decode_activity.hardware_frame_download_us = Some(
+                hardware_download_started
+                    .elapsed()
+                    .as_micros()
+                    .min(u64::MAX as u128) as u64,
+            );
+            self.last_decode_activity.hardware_frames_downloaded = 1;
+            self.last_decode_activity.hw_device_type = self.hw_device_type();
+        }
+        let (display_w, display_h) = self.display_dimensions();
+        let (target_w, target_h) = if out_width > 0 && out_height > 0 {
+            let display_aspect = display_w as f64 / display_h as f64;
+            let target_aspect = out_width as f64 / out_height as f64;
+            if (display_aspect - target_aspect).abs() < 0.01 {
+                (out_width, out_height)
+            } else {
+                let scale = (out_width as f64 / display_w as f64)
+                    .min(out_height as f64 / display_h as f64);
+                let w = (display_w as f64 * scale).round() as u32;
+                let h = (display_h as f64 * scale).round() as u32;
+                (w.max(1), h.max(1))
+            }
+        } else {
+            (display_w, display_h)
+        };
+        let (scale_w, scale_h) = if self.rotation == 90 || self.rotation == 270 {
+            (target_h, target_w)
+        } else {
+            (target_w, target_h)
+        };
+        let convert_started = std::time::Instant::now();
+        let scaled = self.scale_to_rgba_explicit(&cpu_frame, scale_w, scale_h)?;
+        self.last_decode_activity.scale_colorspace_us = convert_started
+            .elapsed()
+            .as_micros()
+            .min(u64::MAX as u128) as u64;
+        let rgba = if self.rotation != 0 {
+            Self::rotate_rgba(&scaled, scale_w, scale_h, self.rotation)
+        } else {
+            scaled
+        };
+        Ok(Some((rgba, target_w, target_h)))
+    }
+
+    /// Consume forward frames until the first presentation frame matching the
+    /// exact preview/legacy acceptance rule (`frame_ts >= ts - 1/60`). This
+    /// keeps sequential bake frame selection identical to preview (`decode_frame`,
+    /// `decode_frame_metal_macos`, `decode_frame_raw_nv12`, `decode_frame_dxgi_windows`)
+    /// without seeking between adjacent requests. When the current presentation
+    /// frame already satisfies `frame_ts >= ts - 1/60`, reuse the cached frame
+    /// instead of advancing past it. On EOF, reuse the final cached frame so
+    /// lower-fps clips do not trigger a legacy fallback on their last tick.
+    pub fn next_frame_at_or_after(
+        &mut self,
+        timestamp_secs: f64,
+        out_width: u32,
+        out_height: u32,
+    ) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+        let ts = self.clamp_timestamp(timestamp_secs);
+        let frame_ts = self.sequential_reader_cursor_pts as f64 * self.time_base.0 as f64
+            / self.time_base.1 as f64;
+        if self.sequential_reader_active
+            && self.sequential_reader_started
+            && self.sequential_reader_cursor_pts >= 0
+            && canonical_frame_accepted(frame_ts, ts)
+        {
+            if let Some((rgba, w, h, req_w, req_h)) = self.last_sequential_frame.as_ref() {
+                if *req_w == out_width && *req_h == out_height {
+                    self.last_decode_activity = DecodeActivity {
+                        seek_count: 0,
+                        frames_decoded: 0,
+                        served_from: ServedFrom::ReusedCurrent,
+                        ..DecodeActivity::default()
+                    };
+                    return Ok(Some((rgba.clone(), *w, *h)));
+                }
+            }
+        }
+        let mut decoded_count = 0u32;
+        let mut total_seek_count = 0u32;
+        let mut total_hw_downloads = 0u32;
+        let mut total_hw_download_us = 0u64;
+        let mut total_scale_colorspace_us = 0u64;
+        let mut had_hw_download = false;
+        let mut hw_device_type = None;
+        loop {
+            let frame = self.next_frame(out_width, out_height)?;
+            total_seek_count = total_seek_count.saturating_add(self.last_decode_activity.seek_count);
+            total_hw_downloads =
+                total_hw_downloads.saturating_add(self.last_decode_activity.hardware_frames_downloaded);
+            total_scale_colorspace_us = total_scale_colorspace_us
+                .saturating_add(self.last_decode_activity.scale_colorspace_us);
+            if let Some(us) = self.last_decode_activity.hardware_frame_download_us {
+                had_hw_download = true;
+                total_hw_download_us = total_hw_download_us.saturating_add(us);
+            }
+            if hw_device_type.is_none() {
+                hw_device_type = self.last_decode_activity.hw_device_type;
+            }
+            if frame.is_some() {
+                decoded_count = decoded_count.saturating_add(1);
+            } else if let Some((rgba, w, h, req_w, req_h)) = self.last_sequential_frame.as_ref() {
+                if *req_w == out_width && *req_h == out_height {
+                    // Container/timeline end fell slightly past the final PTS;
+                    // match `decode_frame`'s last-available-frame behavior and
+                    // keep the sequential reader clean instead of falling back.
+                    self.sequential_failure = None;
+                    self.last_decode_activity = DecodeActivity {
+                        seek_count: total_seek_count,
+                        frames_decoded: decoded_count,
+                        hardware_frames_downloaded: total_hw_downloads,
+                        hardware_frame_download_us: had_hw_download.then_some(total_hw_download_us),
+                        scale_colorspace_us: total_scale_colorspace_us,
+                        served_from: ServedFrom::ReusedCurrent,
+                        hw_device_type,
+                        ..DecodeActivity::default()
+                    };
+                    return Ok(Some((rgba.clone(), *w, *h)));
+                }
+            }
+            let frame_ts = self.sequential_reader_cursor_pts as f64 * self.time_base.0 as f64
+                / self.time_base.1 as f64;
+            if frame.is_none() || canonical_frame_accepted(frame_ts, ts) {
+                if let Some((ref rgba, w, h)) = frame {
+                    self.last_sequential_frame =
+                        Some((rgba.clone(), w, h, out_width, out_height));
+                }
+                self.last_decode_activity.seek_count = total_seek_count;
+                self.last_decode_activity.frames_decoded = decoded_count;
+                self.last_decode_activity.hardware_frames_downloaded = total_hw_downloads;
+                self.last_decode_activity.hardware_frame_download_us =
+                    had_hw_download.then_some(total_hw_download_us);
+                self.last_decode_activity.scale_colorspace_us = total_scale_colorspace_us;
+                self.last_decode_activity.hw_device_type = hw_device_type;
+                return Ok(frame);
+            }
+        }
+    }
+
+    pub fn backward_seek_samples(&self) -> Vec<(i64, i64, i64)> {
+        self.backward_seek_samples.clone()
+    }
+
+    pub fn take_sequential_failure(&mut self) -> Option<SequentialDecodeFailure> {
+        self.sequential_failure.take()
+    }
+
+    pub fn reset_sequential_reader_for_legacy_fallback(&mut self) {
+        self.sequential_reader_active = false;
+        self.sequential_reader_started = false;
+        self.sequential_reader_needs_rewind = true;
+        self.sequential_pending_frames.clear();
+        self.last_sequential_frame = None;
+        self.sequential_reader_cursor_pts = -1;
+        self.sequential_reader_initial_seek = false;
+        self.decoder.flush();
+        self.state.mark_dirty();
+    }
+
+    pub fn decoder_backend_name(&self) -> &'static str {
+        if self.stream_metadata.is_hardware_accelerated {
+            self.hw_device_type().unwrap_or("hardware")
+        } else {
+            "software"
+        }
     }
 
     pub fn last_decode_activity(
@@ -1054,6 +1473,16 @@ impl VideoDecoder {
             last_dxgi_frame: None,
             last_demux_us: 0,
             last_decode_activity: DecodeActivity::default(),
+            last_scaled_seek_reason: "none",
+            sequential_reader_active: false,
+            sequential_reader_started: false,
+            sequential_reader_needs_rewind: false,
+            sequential_reader_cursor_pts: -1,
+            sequential_reader_initial_seek: false,
+            sequential_pending_frames: VecDeque::new(),
+            last_sequential_frame: None,
+            sequential_failure: None,
+            backward_seek_samples: Vec::with_capacity(10),
             // A decoder request without an explicit playback/lookahead label
             // is a user-driven seek by default. Keeping a concrete site here
             // prevents hardware downloads from disappearing into an unknown
@@ -1720,7 +2149,7 @@ impl VideoDecoder {
                 let pts = frame.pts().unwrap_or(0);
                 self.state.current_pts = pts;
                 let frame_ts = pts as f64 * self.time_base.0 as f64 / self.time_base.1 as f64;
-                if frame_ts >= ts - (1.0 / 60.0) {
+                if canonical_frame_accepted(frame_ts, ts) {
                     best_frame = frame;
                     found = true;
                     break 'decode;
@@ -2051,7 +2480,7 @@ impl VideoDecoder {
         out_width: u32,
         out_height: u32,
     ) -> Result<DecodedVideoFrame, String> {
-        let _start = std::time::Instant::now();
+        let decode_started = std::time::Instant::now();
 
         // Clamp to video bounds
         let ts = self.clamp_timestamp(timestamp_secs);
@@ -2066,22 +2495,49 @@ impl VideoDecoder {
         self.state.update_sequential(target_pts);
 
         // Decide: seek or decode forward?
-        let needs_seek = if self.state.current_pts < 0 {
-            // First frame - always seek
-            true
-        } else if target_pts <= self.state.current_pts {
-            // Backward or identical request - must seek
-            true
-        } else if self.state.can_decode_forward(target_pts, sequential_window) {
-            // Forward within window - decode without seeking
-            false
+        let frame_duration_pts = (self.time_base.1 as f64 / self.time_base.0 as f64
+            / self.stream_metadata.nominal_frame_rate_num.max(1) as f64
+            * self.stream_metadata.nominal_frame_rate_den.max(1) as f64)
+            .round()
+            .max(1.0) as i64;
+        // Output bakes may sample a 25 fps source on a 30 fps timeline. In
+        // that case the decoded source frame can legitimately be almost one
+        // source-frame ahead of the requested output timestamp. A 2/3-frame
+        // tolerance caused periodic backward re-seeks at that cadence. Keep
+        // the full source-frame tolerance so repeated output frames reuse the
+        // current decoded frame; larger jumps still seek below.
+        let pts_tolerance = frame_duration_pts.max(1);
+        self.last_scaled_seek_reason = if self.state.current_pts < 0 {
+            "cold_start_or_dirty"
+        } else if target_pts <= self.state.current_pts
+            && self.state.current_pts.saturating_sub(target_pts) > pts_tolerance
+        {
+            "backward_tolerance_exceeded"
+        } else if target_pts > self.state.current_pts
+            && target_pts.saturating_sub(self.state.current_pts) > sequential_window
+        {
+            "forward_window_exceeded"
         } else {
-            // Too far forward - seek
-            true
+            "none"
         };
+        if self.last_scaled_seek_reason == "backward_tolerance_exceeded"
+            && self.backward_seek_samples.len() < 10
+        {
+            self.backward_seek_samples.push((
+                target_pts,
+                self.state.current_pts,
+                self.state.current_pts.saturating_sub(target_pts),
+            ));
+        }
+        let needs_seek = should_seek_scaled_frame(
+            self.state.current_pts,
+            target_pts,
+            pts_tolerance,
+            sequential_window,
+        );
 
-        let mut _seek_time = std::time::Duration::ZERO;
-        let mut _packets_decoded = 0u32;
+        let mut seek_time_us = 0u32;
+        let mut frames_decoded = 0u32;
 
         if needs_seek {
             let seek_start = std::time::Instant::now();
@@ -2103,7 +2559,7 @@ impl VideoDecoder {
             self.state.current_pts = -1; // Reset position after seek
             self.state.gop_start_pts = target_pts; // Approximate GOP start
 
-            _seek_time = seek_start.elapsed();
+            seek_time_us = seek_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
         }
 
         // Decode forward until we reach or pass the target timestamp
@@ -2118,10 +2574,9 @@ impl VideoDecoder {
             if self.decoder.send_packet(&packet).is_err() {
                 continue;
             }
-            _packets_decoded += 1;
-
             let mut frame = ffmpeg::frame::Video::empty();
             while self.decoder.receive_frame(&mut frame).is_ok() {
+                frames_decoded = frames_decoded.saturating_add(1);
                 let frame_pts = frame.pts().unwrap_or(0);
                 let frame_ts = frame_pts as f64 * self.time_base.0 as f64 / self.time_base.1 as f64;
 
@@ -2129,7 +2584,7 @@ impl VideoDecoder {
                 self.state.current_pts = frame_pts;
 
                 // Accept this frame if it's at or just past target
-                if frame_ts >= ts - (1.0 / 60.0) {
+                if canonical_frame_accepted(frame_ts, ts) {
                     best_frame = frame;
                     found = true;
                     break 'decode;
@@ -2171,12 +2626,13 @@ impl VideoDecoder {
                         }
                         let mut frame = ffmpeg::frame::Video::empty();
                         while self.decoder.receive_frame(&mut frame).is_ok() {
+                            frames_decoded = frames_decoded.saturating_add(1);
                             let pts = frame.pts().unwrap_or(0);
                             self.state.current_pts = pts;
                             let frame_ts =
                                 pts as f64 * self.time_base.0 as f64 / self.time_base.1 as f64;
                             best_frame = frame;
-                            if frame_ts >= ts - (1.0 / 60.0) {
+                            if canonical_frame_accepted(frame_ts, ts) {
                                 found = true;
                                 break 'retry_decode;
                             }
@@ -2192,6 +2648,7 @@ impl VideoDecoder {
         if !found && self.decoder.send_eof().is_ok() {
             let mut frame = ffmpeg::frame::Video::empty();
             while self.decoder.receive_frame(&mut frame).is_ok() {
+                frames_decoded = frames_decoded.saturating_add(1);
                 let pts = frame.pts().unwrap_or(0);
                 self.state.current_pts = pts;
                 best_frame = frame;
@@ -2206,8 +2663,17 @@ impl VideoDecoder {
 
         let actual_pts = best_frame.pts().unwrap_or(target_pts);
 
-        // Handle hardware frames (copy back from GPU to CPU if needed)
+        // Handle hardware frames (copy back from GPU to CPU if needed). Keep
+        // this separate from the FFmpeg packet/decode time: this is the
+        // VideoToolbox/D3D11VA readback boundary.
+        let hardware_download_started = std::time::Instant::now();
         let cpu_frame = self.to_cpu_frame(best_frame)?;
+        let hardware_frame_download_us = self.stream_metadata.is_hardware_accelerated.then(|| {
+            hardware_download_started
+                .elapsed()
+                .as_micros()
+                .min(u64::MAX as u128) as u64
+        });
 
         // Dynamic inspection of decoded pixel format
         let source_format = cpu_frame.format();
@@ -2247,8 +2713,10 @@ impl VideoDecoder {
         };
 
         // Single-pass YUV→RGBA scale with display-aware dimensions (preserves alpha)
+        let convert_started = std::time::Instant::now();
         let scaled_rgba =
             self.scale_to_rgba_explicit(&cpu_frame, scale_target_w, scale_target_h)?;
+        let scale_colorspace_us = convert_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         // Rotate if needed
         let rgba = if self.rotation != 0 {
@@ -2257,7 +2725,24 @@ impl VideoDecoder {
             scaled_rgba
         };
 
-        let _total_time = _start.elapsed();
+        let total_decode_us = decode_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let readback_us = hardware_frame_download_us.unwrap_or(0);
+        let _decoder_core_us = total_decode_us
+            .saturating_sub(u64::from(seek_time_us))
+            .saturating_sub(readback_us)
+            .saturating_sub(scale_colorspace_us);
+        let hw_device_type = self.hw_device_type();
+        self.last_demux_us = seek_time_us;
+        self.last_decode_activity = DecodeActivity {
+            seek_count: u32::from(needs_seek),
+            seek_time_us,
+            frames_decoded,
+            hardware_frame_download_us,
+            scale_colorspace_us,
+            hardware_frames_downloaded: u32::from(self.stream_metadata.is_hardware_accelerated),
+            served_from: ServedFrom::DecodedInRequest,
+            hw_device_type,
+        };
 
         // Validate RGBA buffer size matches expected dimensions
         // RGBA format = 4 bytes per pixel
@@ -2637,10 +3122,13 @@ impl VideoDecoder {
             30.0
         };
         let frame_duration_secs = (1.0f64 / stream_fps.max(1.0f64)).min(0.2f64);
-        let pts_tolerance = ((frame_duration_secs * 0.95) * self.time_base.1 as f64
+        // Exact (non-playback) cache hits must stay strictly sub-frame. The
+        // previous `0.95 * frame_duration` rounded with `.max(1.0)` became a
+        // full 1-frame tolerance on `tb = 1/30` clips, causing real 15 fps
+        // judder (`0, 0, 2, 2, 4, 4, ...`).
+        let pts_tolerance = ((frame_duration_secs * 0.45) * self.time_base.1 as f64
             / self.time_base.0 as f64)
-            .round()
-            .max(1.0) as i64;
+            .floor() as i64;
 
         // Allow a ready-frame cache to cover requests that are at most 1–1.5 frames
         // behind the cached PTS. Using 1.5× frame duration for continuous playback
@@ -2654,45 +3142,36 @@ impl VideoDecoder {
             pts_tolerance
         };
 
+        // Canonical frame-selection cache check shared across scrub, playback,
+        // export, and sequential bake: a cached frame is valid only if it
+        // satisfies `canonical_frame_accepted(cached_ts, ts)` and is within
+        // one source frame ahead of `ts` (no stale-frame hold or 15 fps judder).
+        let cached_matches_canonical = |cached_pts: i64| -> bool {
+            let cached_ts = cached_pts as f64 * self.time_base.0 as f64 / self.time_base.1 as f64;
+            canonical_frame_accepted(cached_ts, ts) && (cached_ts - ts) <= frame_duration_secs - (1.0 / 60.0) + 1e-6
+        };
+
         // 1. Check LRU ring-buffer cache for recently decoded frames
-        if options.is_playback {
-            if let Some((pos, _)) = self
-                .raw_nv12_cache
-                .iter()
-                .enumerate()
-                .filter(|(_, cached)| {
-                    cached.quality == options.quality
-                        && (!cached.is_approximate || options.allow_keyframe_approx)
-                        && cached.pts <= target_pts
-                        && target_pts.saturating_sub(cached.pts) <= backward_jitter_threshold
-                })
-                .max_by(|(_, left), (_, right)| left.pts.cmp(&right.pts))
-            {
-                let cached = self.raw_nv12_cache.remove(pos).unwrap();
-                let y_clone = Arc::clone(&cached.y_plane);
-                let uv_clone = Arc::clone(&cached.uv_plane);
-                let width = cached.width;
-                let height = cached.height;
-                let color = cached.color.clone();
-                self.raw_nv12_cache.push_back(cached);
-                self.last_decode_activity = DecodeActivity {
-                    served_from: ServedFrom::ReadyCache,
-                    ..DecodeActivity::default()
-                };
-                return Ok((y_clone, uv_clone, width, height, color));
-            }
-        } else if let Some(pos) = self.raw_nv12_cache.iter().position(|cached| {
-            cached.quality == options.quality
-                && (!cached.is_approximate || options.allow_keyframe_approx)
-                && (cached.pts - target_pts).abs() <= pts_tolerance
-        }) {
+        if let Some((pos, _)) = self
+            .raw_nv12_cache
+            .iter()
+            .enumerate()
+            .filter(|(_, cached)| {
+                cached.quality == options.quality
+                    && (!cached.is_approximate || options.allow_keyframe_approx)
+                    && cached_matches_canonical(cached.pts)
+            })
+            .min_by_key(|(_, cached)| cached.pts)
+        {
             let cached = self.raw_nv12_cache.remove(pos).unwrap();
             let y_clone = Arc::clone(&cached.y_plane);
             let uv_clone = Arc::clone(&cached.uv_plane);
             let width = cached.width;
             let height = cached.height;
             let color = cached.color.clone();
+            let matched_pts = cached.pts;
             self.raw_nv12_cache.push_back(cached);
+            self.state.current_pts = matched_pts;
             self.last_decode_activity = DecodeActivity {
                 served_from: ServedFrom::ReadyCache,
                 ..DecodeActivity::default()
@@ -2703,17 +3182,11 @@ impl VideoDecoder {
         if let Some((cached_pts, y, uv, width, height, color, quality, is_approx)) =
             &self.last_raw_nv12
         {
-            let is_hit = if options.is_playback {
-                *quality == options.quality
-                    && (!*is_approx || options.allow_keyframe_approx)
-                    && *cached_pts <= target_pts
-                    && target_pts.saturating_sub(*cached_pts) <= backward_jitter_threshold
-            } else {
-                *quality == options.quality
-                    && (!*is_approx || options.allow_keyframe_approx)
-                    && (*cached_pts - target_pts).abs() <= pts_tolerance
-            };
+            let is_hit = *quality == options.quality
+                && (!*is_approx || options.allow_keyframe_approx)
+                && cached_matches_canonical(*cached_pts);
             if is_hit {
+                self.state.current_pts = *cached_pts;
                 self.last_decode_activity = DecodeActivity {
                     served_from: ServedFrom::ReadyCache,
                     ..DecodeActivity::default()
@@ -2746,18 +3219,21 @@ impl VideoDecoder {
         );
 
         if action == DecoderSeekAction::ReuseCurrent {
-            if let Some((_, y, uv, width, height, color, _, _)) = &self.last_raw_nv12 {
-                self.last_decode_activity = DecodeActivity {
-                    served_from: ServedFrom::ReusedCurrent,
-                    ..DecodeActivity::default()
-                };
-                return Ok((
-                    Arc::clone(y),
-                    Arc::clone(uv),
-                    *width,
-                    *height,
-                    color.clone(),
-                ));
+            if let Some((cached_pts, y, uv, width, height, color, _, _)) = &self.last_raw_nv12 {
+                if cached_matches_canonical(*cached_pts) {
+                    self.state.current_pts = *cached_pts;
+                    self.last_decode_activity = DecodeActivity {
+                        served_from: ServedFrom::ReusedCurrent,
+                        ..DecodeActivity::default()
+                    };
+                    return Ok((
+                        Arc::clone(y),
+                        Arc::clone(uv),
+                        *width,
+                        *height,
+                        color.clone(),
+                    ));
+                }
             }
         }
 
@@ -2911,6 +3387,28 @@ impl VideoDecoder {
             }
         }
 
+        if !found && best_frame.width() == 0 && self.decoder.send_eof().is_ok() {
+            let mut frame = ffmpeg::frame::Video::empty();
+            while self.decoder.receive_frame(&mut frame).is_ok() {
+                frames_decoded = frames_decoded.saturating_add(1);
+                if is_cancelled() {
+                    return Err("Native preview request cancelled".to_string());
+                }
+                let pts = frame.pts().unwrap_or(0);
+                let frame_ts = pts as f64 * self.time_base.0 as f64 / self.time_base.1 as f64;
+                self.state.current_pts = pts;
+                best_frame = frame;
+                if canonical_frame_accepted(frame_ts, ts) {
+                    found = true;
+                    break;
+                }
+                frame = ffmpeg::frame::Video::empty();
+            }
+            if !found {
+                self.state.current_pts = -1;
+            }
+        }
+
         // A late timestamp can be past the last packet even when it is still
         // inside the container duration. Retry from an earlier keyframe so the
         // preview can use the last available decoded frame.
@@ -2963,7 +3461,7 @@ impl VideoDecoder {
                             let frame_ts =
                                 pts as f64 * self.time_base.0 as f64 / self.time_base.1 as f64;
                             best_frame = frame;
-                            if frame_ts >= ts - (1.0 / 60.0) {
+                            if canonical_frame_accepted(frame_ts, ts) {
                                 found = true;
                                 break 'retry_decode;
                             }
@@ -2979,24 +3477,10 @@ impl VideoDecoder {
 
         // Drain delayed codec output after packet iteration. The decoder is at
         // EOF after this path, so force the next request to seek.
-        if !found && self.decoder.send_eof().is_ok() {
-            let mut frame = ffmpeg::frame::Video::empty();
-            while self.decoder.receive_frame(&mut frame).is_ok() {
-                frames_decoded = frames_decoded.saturating_add(1);
-                if is_cancelled() {
-                    return Err("Native preview request cancelled".to_string());
-                }
-                let pts = frame.pts().unwrap_or(0);
-                self.state.current_pts = pts;
-                best_frame = frame;
-                frame = ffmpeg::frame::Video::empty();
-            }
-            self.state.current_pts = -1;
-        }
-
         if !found && best_frame.width() == 0 {
             return Err(format!("No frame found at {}s", ts));
         }
+        let decoded_best_pts = best_frame.pts().unwrap_or(self.state.current_pts.max(0));
 
         if options.skip_hw_download && self.stream_metadata.is_hardware_accelerated {
             let width = best_frame.width();
@@ -3129,8 +3613,9 @@ impl VideoDecoder {
         let uv_arc: Arc<[u8]> = Arc::from(result.1);
         let is_approx = options.allow_keyframe_approx
             && (self.state.current_pts - target_pts).abs() > pts_tolerance;
+        let cached_actual_pts = decoded_best_pts;
         self.last_raw_nv12 = Some((
-            target_pts,
+            cached_actual_pts,
             Arc::clone(&y_arc),
             Arc::clone(&uv_arc),
             result.2,
@@ -3143,7 +3628,7 @@ impl VideoDecoder {
             self.raw_nv12_cache.pop_front();
         }
         self.raw_nv12_cache.push_back(CachedNv12Frame {
-            pts: target_pts,
+            pts: cached_actual_pts,
             y_plane: Arc::clone(&y_arc),
             uv_plane: Arc::clone(&uv_arc),
             width: result.2,
@@ -3228,10 +3713,13 @@ impl VideoDecoder {
             30.0
         };
         let frame_duration_secs = (1.0f64 / stream_fps.max(1.0f64)).min(0.2f64);
-        let pts_tolerance = ((frame_duration_secs * 0.95) * self.time_base.1 as f64
+        // Exact (non-playback) cache hits must stay strictly sub-frame. The
+        // previous `0.95 * frame_duration` rounded with `.max(1.0)` became a
+        // full 1-frame tolerance on `tb = 1/30` clips, causing real 15 fps
+        // judder (`0, 0, 2, 2, 4, 4, ...`).
+        let pts_tolerance = ((frame_duration_secs * 0.45) * self.time_base.1 as f64
             / self.time_base.0 as f64)
-            .round()
-            .max(1.0) as i64;
+            .floor() as i64;
         let backward_jitter_threshold = if options.is_playback {
             ((frame_duration_secs * 1.5) * self.time_base.1 as f64 / self.time_base.0 as f64)
                 .round()
@@ -3573,8 +4061,13 @@ impl VideoDecoder {
                 let uv_arc: Arc<[u8]> = Arc::from(result.1);
                 let is_approx = options.allow_keyframe_approx
                     && (self.state.current_pts - target_pts).abs() > pts_tolerance;
+                let cached_actual_pts = if self.state.current_pts >= 0 {
+                    self.state.current_pts
+                } else {
+                    target_pts
+                };
                 self.last_raw_nv12 = Some((
-                    target_pts,
+                    cached_actual_pts,
                     Arc::clone(&y_arc),
                     Arc::clone(&uv_arc),
                     result.2,
@@ -3587,7 +4080,7 @@ impl VideoDecoder {
                     self.raw_nv12_cache.pop_front();
                 }
                 self.raw_nv12_cache.push_back(CachedNv12Frame {
-                    pts: target_pts,
+                    pts: cached_actual_pts,
                     y_plane: Arc::clone(&y_arc),
                     uv_plane: Arc::clone(&uv_arc),
                     width: result.2,
@@ -3629,10 +4122,13 @@ impl VideoDecoder {
             30.0
         };
         let frame_duration_secs = (1.0f64 / stream_fps.max(1.0f64)).min(0.2f64);
-        let pts_tolerance = ((frame_duration_secs * 0.95) * self.time_base.1 as f64
+        // Exact (non-playback) cache hits must stay strictly sub-frame. The
+        // previous `0.95 * frame_duration` rounded with `.max(1.0)` became a
+        // full 1-frame tolerance on `tb = 1/30` clips, causing real 15 fps
+        // judder (`0, 0, 2, 2, 4, 4, ...`).
+        let pts_tolerance = ((frame_duration_secs * 0.45) * self.time_base.1 as f64
             / self.time_base.0 as f64)
-            .round()
-            .max(1.0) as i64;
+            .floor() as i64;
         let backward_jitter_threshold = if options.is_playback {
             ((frame_duration_secs * 1.5) * self.time_base.1 as f64 / self.time_base.0 as f64)
                 .round()
@@ -4166,8 +4662,13 @@ impl VideoDecoder {
                 let uv_arc: Arc<[u8]> = Arc::from(result.1);
                 let is_approx = options.allow_keyframe_approx
                     && (self.state.current_pts - target_pts).abs() > pts_tolerance;
+                let cached_actual_pts = if self.state.current_pts >= 0 {
+                    self.state.current_pts
+                } else {
+                    target_pts
+                };
                 self.last_raw_nv12 = Some((
-                    target_pts,
+                    cached_actual_pts,
                     Arc::clone(&y_arc),
                     Arc::clone(&uv_arc),
                     result.2,
@@ -4180,7 +4681,7 @@ impl VideoDecoder {
                     self.raw_nv12_cache.pop_front();
                 }
                 self.raw_nv12_cache.push_back(CachedNv12Frame {
-                    pts: target_pts,
+                    pts: cached_actual_pts,
                     y_plane: Arc::clone(&y_arc),
                     uv_plane: Arc::clone(&uv_arc),
                     width: result.2,
@@ -4465,6 +4966,99 @@ impl VideoDecoder {
                 dst
             }
             _ => src.to_vec(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_selection_parity_tests {
+    use super::VideoDecoder;
+
+    #[test]
+    fn decoder_frame_selection_parity_table() {
+        let home = match std::env::var("HOME") {
+            Ok(home) => std::path::PathBuf::from(home),
+            Err(_) => return,
+        };
+        let clips = [
+            ("25->30", home.join("Downloads/slap-green.mp4"), None),
+            ("24->30", home.join("Downloads/green-1.mp4"), None),
+            ("30->30", home.join("Downloads/green-screen.mp4"), None),
+            // Cap 60->30 software full-clip sweep to first 30s (900 frames) so test completes in ~20s.
+            ("60->30", home.join("Downloads/clypra-testing.mp4"), Some(900usize)),
+        ];
+        for (label, path, max_frames) in clips {
+            if !path.exists() {
+                eprintln!("SKIP {label}: missing {}", path.display());
+                continue;
+            }
+            let path_str = path.to_string_lossy().to_string();
+            let mut scrub = VideoDecoder::open_software(&path_str).expect("scrub");
+            let mut playback = VideoDecoder::open_software(&path_str).expect("playback");
+            let mut legacy = VideoDecoder::open_software(&path_str).expect("legacy");
+            let mut sequential = VideoDecoder::open_software(&path_str).expect("sequential");
+            sequential.begin_sequential_reader(0.0).expect("begin sequential");
+
+            let total_frames = ((scrub.duration * 30.0).floor() as usize).max(1);
+            let checked_frames = max_frames.map_or(total_frames, |cap| total_frames.min(cap));
+            let mut scrub_seq_diffs = 0usize;
+            let mut playback_seq_diffs = 0usize;
+            let mut legacy_backward_jumps = 0usize;
+            let mut prev_legacy_pts = -1i64;
+            let mut sample_rows = Vec::new();
+            let pb_opts = super::DecodeFrameOptions {
+                is_playback: true,
+                allow_keyframe_approx: false,
+                ..Default::default()
+            };
+            let scrub_opts = super::DecodeFrameOptions {
+                is_playback: false,
+                allow_keyframe_approx: false,
+                ..Default::default()
+            };
+
+            for i in 0..checked_frames {
+                let ts = i as f64 / 30.0;
+                let _ = scrub.decode_frame_raw_nv12_with_options(ts, scrub_opts, || false).expect("scrub");
+                let scrub_pts = scrub.last_raw_nv12.as_ref().map(|entry| entry.0).unwrap_or(scrub.state.current_pts);
+                let _ = playback.decode_frame_raw_nv12_with_options(ts, pb_opts, || false).expect("playback");
+                let pb_pts = playback.last_raw_nv12.as_ref().map(|entry| entry.0).unwrap_or(playback.state.current_pts);
+                let _ = sequential.next_frame_at_or_after(ts, 160, 90).expect("seq");
+                let seq_pts = sequential.sequential_reader_cursor_pts;
+                let leg_pts = if i < 60 {
+                    let _ = legacy.decode_frame(ts, 160, 90).expect("legacy");
+                    if prev_legacy_pts >= 0 && legacy.state.current_pts < prev_legacy_pts {
+                        legacy_backward_jumps += 1;
+                    }
+                    prev_legacy_pts = legacy.state.current_pts;
+                    Some(legacy.state.current_pts)
+                } else {
+                    None
+                };
+                if scrub_pts != seq_pts {
+                    scrub_seq_diffs += 1;
+                }
+                if pb_pts != seq_pts {
+                    playback_seq_diffs += 1;
+                }
+                if i < 12 || ((scrub_pts != seq_pts || pb_pts != seq_pts) && sample_rows.len() < 30) {
+                    sample_rows.push((i, ts, scrub_pts, pb_pts, leg_pts, seq_pts));
+                }
+            }
+            println!(
+                "\n=== FULL-CLIP FRAME SELECTION {label} (checked={checked_frames}/{total_frames}, tb={}/{}) ===",
+                scrub.time_base.0, scrub.time_base.1
+            );
+            println!(
+                "SUMMARY {label}: scrub_vs_seq_diffs={scrub_seq_diffs} playback_vs_seq_diffs={playback_seq_diffs} legacy_backward_jumps(0..60)={legacy_backward_jumps}"
+            );
+            for (i, ts, sp, pp, lp, qp) in sample_rows {
+                println!(
+                    "  i={i:4} ts={ts:7.4} scrub={sp:6} playback={pp:6} legacy={lp:?} seq={qp:6}"
+                );
+            }
+            assert_eq!(scrub_seq_diffs, 0, "{label} had {scrub_seq_diffs} scrub vs sequential mismatches");
+            assert_eq!(playback_seq_diffs, 0, "{label} had {playback_seq_diffs} playback vs sequential mismatches");
         }
     }
 }
