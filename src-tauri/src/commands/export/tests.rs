@@ -83,7 +83,7 @@ mod tests {
             },
         ];
 
-        let filter_complex = build_export_audio_filter_complex(&clips, 5.0);
+        let filter_complex = build_export_audio_filter_complex(&clips, 5.0, "h264");
 
         // CLY-BUG-003: amix must specify normalize=0 to avoid automatic attenuation
         assert!(
@@ -92,9 +92,133 @@ mod tests {
             filter_complex
         );
         assert!(
+            filter_complex.contains("[0:v]scale=out_color_matrix=bt709:out_range=tv[v];"),
+            "Expected Rec.709 limited-range conversion in export filter_complex, got: {}",
+            filter_complex
+        );
+        assert!(
             !filter_complex.contains(":normalize=1"),
             "amix must never normalize=1 in Clypra export"
         );
+    }
+
+    #[test]
+    fn test_export_video_scale_filter_both_branches_and_gif_exclusion() {
+        let expected = "scale=out_color_matrix=bt709:out_range=tv";
+        for yuv_codec in ["h264", "h265", "hevc", "prores", "vp9", "webm"] {
+            assert_eq!(
+                export_video_scale_filter(yuv_codec),
+                Some(expected),
+                "video-only branch must convert RGBA->BT.709 TV range for {yuv_codec}"
+            );
+            let fc = build_export_audio_filter_complex(&[], 2.0, yuv_codec);
+            assert!(
+                fc.starts_with(&format!("[0:v]{expected}[v];")),
+                "audio-mix branch must emit BT.709 TV conversion for {yuv_codec}, got: {fc}"
+            );
+        }
+
+        for rgb_codec in ["gif", "png", "bmp", "tiff", "rgba", "rgb24"] {
+            assert_eq!(
+                export_video_scale_filter(rgb_codec),
+                None,
+                "RGB/palette codec {rgb_codec} must never receive out_range=tv"
+            );
+            let fc = build_export_audio_filter_complex(&[], 2.0, rgb_codec);
+            assert!(
+                !fc.contains("out_range=tv") && fc.starts_with("[0:v]null[v];"),
+                "audio-mix branch must not emit out_range=tv for {rgb_codec}, got: {fc}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_gif_palette_filter_preserves_grey_128() {
+        assert!(
+            GIF_PALETTE_FILTER.contains("palettegen")
+                && GIF_PALETTE_FILTER.contains("paletteuse")
+                && !GIF_PALETTE_FILTER.contains("out_range=tv"),
+            "GIF filter must use palettegen/paletteuse without out_range=tv"
+        );
+        let dir = std::env::temp_dir().join(format!("clypra-gif-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let raw_path = dir.join("g128.rgba");
+        let gif_path = dir.join("g128.gif");
+        let pixel = [128u8, 128u8, 128u8, 255u8];
+        let mut raw = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..(64 * 64) {
+            raw.extend_from_slice(&pixel);
+        }
+        std::fs::write(&raw_path, raw).expect("write raw rgba");
+
+        let enc = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s",
+                "64x64",
+                "-r",
+                "10",
+                "-i",
+                raw_path.to_str().unwrap(),
+                "-vf",
+                GIF_PALETTE_FILTER,
+                "-c:v",
+                "gif",
+                "-loop",
+                "0",
+                gif_path.to_str().unwrap(),
+            ])
+            .status();
+        if let Ok(status) = enc {
+            if status.success() {
+                let dec = std::process::Command::new("ffmpeg")
+                    .args([
+                        "-v",
+                        "error",
+                        "-i",
+                        gif_path.to_str().unwrap(),
+                        "-frames:v",
+                        "1",
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        "rgb24",
+                        "-",
+                    ])
+                    .output()
+                    .expect("decode gif");
+                assert!(dec.status.success());
+                assert!(dec.stdout.len() >= 3);
+                assert_eq!(&dec.stdout[0..3], &[128, 128, 128]);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_select_gif_video_filter_oom_guard() {
+        // 10s 720p@15fps = 150 frames -> 552,960,000 bytes (under 1 GB cap)
+        assert_eq!(
+            select_gif_video_filter(1280, 720, 150),
+            Some(GIF_PALETTE_FILTER)
+        );
+        // Exact boundary fits
+        assert_eq!(
+            select_gif_video_filter(1000, 1000, 250),
+            Some(GIF_PALETTE_FILTER)
+        );
+        // One frame over boundary falls back to streaming GIF encoder
+        assert_eq!(select_gif_video_filter(1000, 1000, 251), None);
+        // 30s 1080p@15fps = 450 frames -> 3,732,480,000 bytes (exceeds 1 GB cap)
+        assert_eq!(select_gif_video_filter(1920, 1080, 450), None);
+        // Overflow safety via saturating_mul
+        assert_eq!(select_gif_video_filter(7680, 4320, u64::MAX), None);
     }
 
     #[test]
@@ -129,7 +253,7 @@ mod tests {
             downmix: None,
         };
 
-        let filter = build_export_audio_filter_complex(&[clip_2x], 10.0);
+        let filter = build_export_audio_filter_complex(&[clip_2x], 10.0, "h264");
         // atrim must cover 5.0 * 2.0 = 10.0 seconds of source audio
         assert!(filter.contains("atrim=start=0.000:end=10.000"));
         // atempo filter must be included

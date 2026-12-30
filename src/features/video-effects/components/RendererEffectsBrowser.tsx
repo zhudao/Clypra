@@ -5,6 +5,7 @@
  */
 
 import { useState, useEffect, useMemo, useRef } from "react";
+import { useI18n } from "@/i18n";
 import { Loader2, Smile, Star } from "lucide-react";
 import { DownloadIcon, PlusIcon } from "@/components/ui/icons";
 import { VideoEffectsApi } from "../api/videoEffectsApi";
@@ -12,7 +13,11 @@ import { type EffectMetadata } from "@clypra-studio/engine";
 import type { EffectRenderer as EffectRendererType } from "@clypra-studio/engine";
 import type { TabType } from "@/components/editor/sidebar";
 import { useFavoritesStore } from "@/store/favoritesStore";
+import { useSettingsStore } from "@/store/settingsStore";
 import { getBuiltinPacksForCategory } from "../builtinPacks";
+import { isCatalogItemVisibleInEditor } from "@/lib/catalog/catalogAvailability";
+import { getLocalV2VideoEffectsForCategory } from "@/lib/catalog/localCatalogSlice";
+import { useFeatureFlag } from "@/core/config/featureFlags";
 
 export const NATIVE_SUPPORTED_EFFECT_RENDERERS = new Set<string>([
   "vignette",
@@ -38,6 +43,7 @@ export function RendererEffectsBrowser({
   showApplyButton = true,
   selectedCategory = "essentials",
 }: RendererEffectsBrowserProps) {
+  const { t } = useI18n();
   const [effects, setEffects] = useState<EffectMetadata[]>([]);
   const [loading, setLoading] = useState(false);
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
@@ -46,6 +52,7 @@ export function RendererEffectsBrowser({
   );
   const [searchQuery, setSearchQuery] = useState("");
 
+  const allowUnvalidated = useFeatureFlag("showUnvalidatedCatalogItems");
   const {
     favorites,
     downloadedEffects,
@@ -64,17 +71,31 @@ export function RendererEffectsBrowser({
     setLoading(true);
     try {
       const packs = getBuiltinPacksForCategory(selectedCategory);
-      const metadata: EffectMetadata[] = packs.map((p) => ({
-        id: p.id as any,
-        name: p.name,
-        category: p.category as any,
-        description: "",
-        defaultParams: p.defaultParams as any,
-        parameterSchema: {},
-        tags: [],
-        packManifest: p.packManifest,
-        wgsl: p.wgsl,
-      }));
+      const localV2 = getLocalV2VideoEffectsForCategory(selectedCategory);
+      const metadata: EffectMetadata[] = [
+        ...localV2.map((entry) => ({
+          id: entry.id as any,
+          renderer: entry.renderer,
+          name: entry.name,
+          category: entry.category as any,
+          description: entry.description,
+          defaultParams: entry.defaultParams as any,
+          parameterSchema: entry.parameterSchema,
+          tags: entry.tags,
+          status: entry.status,
+        }) as unknown as EffectMetadata),
+        ...packs.map((p) => ({
+          id: p.id as any,
+          name: p.name,
+          category: p.category as any,
+          description: "",
+          defaultParams: p.defaultParams as any,
+          parameterSchema: {},
+          tags: [],
+          packManifest: p.packManifest,
+          wgsl: p.wgsl,
+        })),
+      ];
       const urls: Record<string, string> = {};
       for (const p of packs) {
         if (p.previewUrl) urls[p.id] = p.previewUrl;
@@ -117,7 +138,7 @@ export function RendererEffectsBrowser({
         {
           id: effect.id,
           name: effect.name,
-          renderer: effect.id,
+          renderer: effect.renderer || effect.id,
           params: effect.defaultParams || {},
           ...(effect.packManifest ? { packManifest: effect.packManifest } : {}),
           ...(effect.wgsl ? { wgsl: effect.wgsl } : {}),
@@ -149,16 +170,25 @@ export function RendererEffectsBrowser({
 
   const filteredEffects = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
-    if (!query) return effects;
-    return effects.filter(
-      (effect: EffectMetadata) =>
+    return effects.filter((effect: EffectMetadata) => {
+      if (
+        !isCatalogItemVisibleInEditor(effect as any, {
+          isDev: import.meta.env.DEV,
+          allowUnvalidated,
+        })
+      ) {
+        return false;
+      }
+      if (!query) return true;
+      return (
         effect.name.toLowerCase().includes(query) ||
         (effect.description &&
           effect.description.toLowerCase().includes(query)) ||
         (effect.tags &&
-          effect.tags.some((tag: string) => tag.toLowerCase().includes(query))),
-    );
-  }, [effects, searchQuery]);
+          effect.tags.some((tag: string) => tag.toLowerCase().includes(query)))
+      );
+    });
+  }, [effects, searchQuery, allowUnvalidated]);
 
   return (
     <div className="flex flex-col h-full bg-transparent">
@@ -178,6 +208,19 @@ export function RendererEffectsBrowser({
             <p className="mt-1 text-[11px] leading-relaxed text-text-muted">
               Try a different search or category
             </p>
+            {import.meta.env.DEV && !allowUnvalidated && (
+              <button
+                type="button"
+                onClick={() =>
+                  useSettingsStore
+                    .getState()
+                    .setExperimentalFlag("showUnvalidatedCatalogItems", true)
+                }
+                className="mt-3 px-2.5 py-1 rounded-md border border-accent/40 bg-accent/10 text-[11px] font-medium text-accent hover:bg-accent/20 transition-colors cursor-pointer"
+              >
+                {t("settings.editor.flags.showUnvalidatedCatalogItems")}
+              </button>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-3 gap-1.5">

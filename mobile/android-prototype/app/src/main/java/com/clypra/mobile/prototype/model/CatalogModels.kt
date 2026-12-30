@@ -22,6 +22,7 @@ enum class CatalogKind(val displayName: String) {
     STICKER("Stickers"),
     FILTER("Filters & LUTs"),
     VIDEO_EFFECT("Video Effects"),
+    BODY_EFFECT("Body Effects"),
     TRANSITION("Transitions"),
     AUDIO("Audio Library"),
     STOCK_CLIP("Stock Clips")
@@ -258,6 +259,7 @@ object RemoteCatalogClient {
         CatalogKind.TRANSITION -> "$BASE_URL/transitions/manifest"
         CatalogKind.STICKER -> "$BASE_URL/stickers"
         CatalogKind.VIDEO_EFFECT -> "$BASE_URL/video-effects/manifest"
+        CatalogKind.BODY_EFFECT -> "$BASE_URL/body-effects/manifest"
         CatalogKind.AUDIO -> "$BASE_URL/audio/music"
         CatalogKind.TEXT_TEMPLATE -> "$BASE_URL/text-templates/lower-third"
         CatalogKind.TEXT_EFFECT -> "$BASE_URL/text-effects/neon"
@@ -724,7 +726,12 @@ object RemoteCatalogClient {
             }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             val parsed = parse(kind, body)
-            if (parsed.isNotEmpty()) {
+            val isValidJson = runCatching {
+                val trimmed = body.trim()
+                if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONObject(trimmed)
+                true
+            }.getOrDefault(false)
+            if (parsed.isNotEmpty() || isValidJson) {
                 saveCache(kind, parsed)
             }
             val elapsedMs = (System.nanoTime() - startMs) / 1_000_000.0
@@ -1125,6 +1132,34 @@ object RemoteCatalogClient {
                     }
                 }
             }
+            CatalogKind.BODY_EFFECT -> {
+                val arr = root.optJSONArray("body-effects") ?: return emptyList()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val id = obj.optString("id").takeIf { it.isNotEmpty() } ?: continue
+                        val name = obj.optString("name").takeIf { it.isNotEmpty() } ?: continue
+                        val cat = obj.optString("category", "Glow")
+                        val renderer = obj.optString("renderer").ifEmpty { null }
+                        val params = extractDoubleMap(obj.optJSONObject("params"))
+                        add(
+                            CatalogItem(
+                                id = id,
+                                kind = CatalogKind.BODY_EFFECT,
+                                category = cat.replaceFirstChar { it.titlecase(Locale.US) },
+                                title = name,
+                                revisionId = obj.optString("revisionId", "live-v1").ifEmpty { "live-v1" },
+                                contentHash = "api:$id",
+                                colorSeedHex = 0xFF0E7490,
+                                isBuiltIn = false,
+                                isFromApi = true,
+                                renderer = renderer,
+                                params = params
+                            )
+                        )
+                    }
+                }
+            }
             CatalogKind.STICKER -> {
                 val arr = root.optJSONArray("stickers") ?: return emptyList()
                 buildList {
@@ -1232,6 +1267,44 @@ class CatalogRepository {
     fun hasRemote(kind: CatalogKind): Boolean = !remoteItemsByKind[kind].isNullOrEmpty()
 
     fun hasAttemptedRemote(kind: CatalogKind): Boolean = remoteItemsByKind.containsKey(kind)
+
+    /**
+     * Returns true when a clip references a filter/effect/transition missing from both built-in
+     * presets and the loaded/cached remote catalog (e.g. after v1 items are unpublished or an empty
+     * catalog response clears stale items). Ignores `"None"`, empty values, and custom `.cube` LUT paths.
+     */
+    fun isAppliedPresetUnavailable(kind: CatalogKind, nameOrId: String?): Boolean {
+        val raw = nameOrId?.trim().orEmpty()
+        if (raw.isEmpty() || raw == "None") return false
+        if (kind == CatalogKind.FILTER && (raw.startsWith("/") || raw.endsWith(".cube", ignoreCase = true))) {
+            return false
+        }
+        if (allCatalogItems.any { it.kind == kind && it.isBuiltIn && (it.title == raw || it.id == raw) }) {
+            return false
+        }
+        val remote = remoteItemsByKind[kind] ?: RemoteCatalogClient.loadCache(kind)
+        if (remote.any { it.title == raw || it.id == raw }) {
+            return false
+        }
+        return hasAttemptedRemote(kind) || remote.isNotEmpty()
+    }
+
+    fun unavailableAppliedItems(project: Project): List<String> {
+        val out = linkedSetOf<String>()
+        for (clip in project.clips) {
+            if (isAppliedPresetUnavailable(CatalogKind.FILTER, clip.filterPreset)) {
+                out.add("Filter: ${clip.filterPreset}")
+            }
+            if (isAppliedPresetUnavailable(CatalogKind.VIDEO_EFFECT, clip.effectKind)) {
+                out.add("Effect: ${clip.effectKind}")
+            }
+            val tr = clip.transitionAfter
+            if (!tr.isNullOrBlank() && isAppliedPresetUnavailable(CatalogKind.TRANSITION, tr)) {
+                out.add("Transition: $tr")
+            }
+        }
+        return out.toList()
+    }
 
     /** Returns all unique API-sourced items currently loaded in memory or disk cache (zero static dummy items). */
     fun allCachedApiItems(): List<CatalogItem> {

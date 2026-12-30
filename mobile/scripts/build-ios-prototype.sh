@@ -59,7 +59,7 @@ cat > "$APP_BUNDLE/Info.plist" <<PLIST
   <key>CFBundleExecutable</key>
   <string>Clypra</string>
   <key>CFBundleIdentifier</key>
-  <string>com.deenminder.clypra.mobile</string>
+  <string>com.clypra.mobile.prototype</string>
   <key>CFBundleName</key>
   <string>Clypra</string>
   <key>CFBundleDisplayName</key>
@@ -83,6 +83,34 @@ cat > "$APP_BUNDLE/Info.plist" <<PLIST
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
+  <key>LSSupportsOpeningDocumentsInPlace</key>
+  <false/>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Video</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.movie</string>
+        <string>public.video</string>
+        <string>public.mpeg-4</string>
+        <string>com.apple.quicktime-movie</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Image</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.image</string>
+      </array>
+    </dict>
+  </array>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>MinimumOSVersion</key>

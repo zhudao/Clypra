@@ -107,6 +107,11 @@ final class PrototypeStore: ObservableObject {
     @Published var catalogFetchingKind: CatalogKind? = nil
     @Published var isComparingOriginal: Bool = false
     @Published var favoriteFilterIds: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "clypra.favFilters") ?? [])
+    @Published var bookmarkedCatalogKeys: Set<String> = {
+        let existing = Set(UserDefaults.standard.stringArray(forKey: "clypra.bookmarkedCatalogKeys") ?? [])
+        let filters = Set(UserDefaults.standard.stringArray(forKey: "clypra.favFilters") ?? [])
+        return existing.union(filters.map { "\(CatalogKind.filter.rawValue):\($0)" })
+    }()
     @Published var sourceRangeAsset: ProjectMediaAsset? = nil
     @Published var pendingLongVideoImport: PendingLongVideoImport? = nil
     @Published var showDebugMenu: Bool = false
@@ -134,6 +139,9 @@ final class PrototypeStore: ObservableObject {
     @Published var transferStage: TransferStage = .idle
     @Published var transferProgress: Double = 0.0
     @Published var isRecordingVoiceOver: Bool = false
+    @Published var isImportingSharedMedia: Bool = false
+    @Published var sharedImportLabel: String = "Opening shared media…"
+    @Published var skipInitialSplash: Bool = false
     @Published var toast: ToastMessage? = nil
 
     private var seq = 100
@@ -252,6 +260,67 @@ final class PrototypeStore: ObservableObject {
             pendingImportAsOverlay = false
             activeSheet = .mediaPicker
         }
+    }
+
+    /// Opens media shared or opened from another app directly into a newly created project in the Editor.
+    @discardableResult
+    func openSharedMediaAssets(_ assets: [MediaAsset], totalRequested: Int? = nil) -> Bool {
+        let valid = assets.filter { !$0.isCorrupt }
+        guard !valid.isEmpty else {
+            showToast("Couldn't open shared media. File may be unavailable or unsupported.")
+            return false
+        }
+
+        if activeProjectId != nil {
+            closeEditor()
+        }
+        showSpotlightSearch = false
+        showNewProjectSheet = false
+        projectMenuTarget = nil
+        deleteProjectConfirmTarget = nil
+        showDebugMenu = false
+
+        let primaryVisual = valid.first(where: { $0.kind != .audio }) ?? valid[0]
+        let supportedAspects: Set<String> = ["16:9", "9:16", "1:1", "21:9"]
+        let aspect = supportedAspects.contains(primaryVisual.aspectLabel) ? primaryVisual.aspectLabel : defaultAspect
+        let projectName = RealMediaImporter.suggestProjectName(primaryVisual.name, kind: primaryVisual.kind)
+
+        createProject(name: projectName, aspectRatio: aspect, openPickerAfter: false)
+        importMediaAssets(valid, asOverlay: false)
+        selectedClipId = activeProject?.clips.first?.id
+        playheadSec = 0.0
+
+        let requested = totalRequested ?? assets.count
+        let skipped = max(0, requested - valid.count)
+        let message: String
+        if valid.count == 1 && skipped == 0 {
+            message = "Opened \"\(projectName)\""
+        } else if skipped == 0 {
+            message = "Opened \(valid.count) shared items"
+        } else {
+            message = "Opened \(valid.count) shared item(s) (\(skipped) skipped)"
+        }
+        showToast(message)
+
+        if autoSaveEnabled {
+            ProjectPersistence.save(
+                PersistedAppState(
+                    darkTheme: darkTheme,
+                    defaultAspect: defaultAspect,
+                    defaultFps: defaultFps,
+                    previewQuality: previewQuality,
+                    proxyEditingEnabled: proxyEditingEnabled,
+                    autoSaveEnabled: autoSaveEnabled,
+                    projects: projects,
+                    magneticSnapEnabled: scenario.magneticSnapEnabled,
+                    hapticsEnabled: scenario.hapticsEnabled,
+                    reduceMotion: scenario.reduceMotion,
+                    isOnline: scenario.isOnline,
+                    themeTransitionStyle: themeTransitionStyle.rawValue
+                )
+            )
+        }
+        return true
     }
 
     private static let maxHistoryEntries = 100
@@ -1544,6 +1613,8 @@ final class PrototypeStore: ObservableObject {
                 (tracks, clips.map { c in var copy = c; if c.id == target.id { copy.effectKind = item.title; copy.catalogRevisionId = item.revisionId; copy.catalogContentHash = item.contentHash }; return copy })
             }
             showToast("Applied effect: \(item.title)")
+        case .bodyEffect:
+            showToast("\(item.title) requires an on-device subject matte (coming soon on mobile)")
         case .transition:
             guard let target = selectedClip ?? activeProject?.clips.first(where: { $0.kind == .video }) else {
                 showToast("Add a video clip first")
@@ -1664,13 +1735,49 @@ final class PrototypeStore: ObservableObject {
         }
     }
 
+    func bookmarkKey(kind: CatalogKind, id: String) -> String {
+        "\(kind.rawValue):\(id)"
+    }
+
+    func isBookmarked(_ item: CatalogItem) -> Bool {
+        bookmarkedCatalogKeys.contains(bookmarkKey(kind: item.kind, id: item.id)) ||
+            (item.kind == .filter && favoriteFilterIds.contains(item.id))
+    }
+
+    func toggleBookmark(_ item: CatalogItem) {
+        let key = bookmarkKey(kind: item.kind, id: item.id)
+        let added: Bool
+        if bookmarkedCatalogKeys.contains(key) {
+            bookmarkedCatalogKeys.remove(key)
+            added = false
+        } else {
+            bookmarkedCatalogKeys.insert(key)
+            added = true
+        }
+        UserDefaults.standard.set(Array(bookmarkedCatalogKeys), forKey: "clypra.bookmarkedCatalogKeys")
+        if item.kind == .filter {
+            if added {
+                favoriteFilterIds.insert(item.id)
+            } else {
+                favoriteFilterIds.remove(item.id)
+            }
+            UserDefaults.standard.set(Array(favoriteFilterIds), forKey: "clypra.favFilters")
+        }
+        showToast(added ? "Bookmarked \(item.title)" : "Removed bookmark")
+        haptic(0)
+    }
+
     func toggleFavoriteFilter(_ id: String) {
+        let key = bookmarkKey(kind: .filter, id: id)
         if favoriteFilterIds.contains(id) {
             favoriteFilterIds.remove(id)
+            bookmarkedCatalogKeys.remove(key)
         } else {
             favoriteFilterIds.insert(id)
+            bookmarkedCatalogKeys.insert(key)
         }
         UserDefaults.standard.set(Array(favoriteFilterIds), forKey: "clypra.favFilters")
+        UserDefaults.standard.set(Array(bookmarkedCatalogKeys), forKey: "clypra.bookmarkedCatalogKeys")
         haptic(0)
     }
 

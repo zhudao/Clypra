@@ -9,6 +9,7 @@ enum CatalogKind: String, CaseIterable, Codable {
     case sticker = "Stickers"
     case filter = "Filters & LUTs"
     case videoEffect = "Video Effects"
+    case bodyEffect = "Body Effects"
     case transition = "Transitions"
     case audio = "Audio Library"
     case stockClip = "Stock Clips"
@@ -192,6 +193,7 @@ enum RemoteCatalogClient {
         case .transition: return "\(baseUrl)/transitions/manifest"
         case .sticker: return "\(baseUrl)/stickers"
         case .videoEffect: return "\(baseUrl)/video-effects/manifest"
+        case .bodyEffect: return "\(baseUrl)/body-effects/manifest"
         case .audio: return "\(baseUrl)/audio/music"
         case .textTemplate: return "\(baseUrl)/text-templates/lower-third"
         case .textEffect: return "\(baseUrl)/text-effects/neon"
@@ -313,7 +315,7 @@ enum RemoteCatalogClient {
                 return nil
             }
             let parsed = parse(kind: kind, data: data)
-            if !parsed.isEmpty {
+            if !parsed.isEmpty || (try? JSONSerialization.jsonObject(with: data)) != nil {
                 saveCache(kind: kind, items: parsed)
             }
             let ms = Date().timeIntervalSince(start) * 1000.0
@@ -764,7 +766,7 @@ enum RemoteCatalogClient {
         return cacheDir?.appendingPathComponent("\(slug).json")
     }
 
-    private static func parse(kind: CatalogKind, data: Data) -> [CatalogItem] {
+    static func parse(kind: CatalogKind, data: Data) -> [CatalogItem] {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         switch kind {
         case .filter:
@@ -812,6 +814,22 @@ enum RemoteCatalogClient {
                     revisionId: (obj["revisionId"] as? String) ?? "live-v1",
                     contentHash: "api:\(id)",
                     colorSeedHex: hex, isBuiltIn: false, isFromApi: true,
+                    renderer: renderer, params: params
+                )
+            }
+        case .bodyEffect:
+            let arr = (json["body-effects"] as? [[String: Any]]) ?? []
+            return arr.compactMap { obj in
+                guard let id = obj["id"] as? String, let name = obj["name"] as? String else { return nil }
+                let cat = (obj["category"] as? String) ?? "Glow"
+                let renderer = obj["renderer"] as? String
+                let rawParams = (obj["params"] as? [String: Any]) ?? [:]
+                let params = rawParams.compactMapValues { ($0 as? NSNumber)?.doubleValue }
+                return CatalogItem(
+                    id: id, kind: .bodyEffect, category: cat.capitalized, title: name,
+                    revisionId: (obj["revisionId"] as? String) ?? "live-v1",
+                    contentHash: "api:\(id)",
+                    colorSeedHex: 0x0E7490, isBuiltIn: false, isFromApi: true,
                     renderer: renderer, params: params
                 )
             }
@@ -884,6 +902,47 @@ final class CatalogRepository {
 
     func hasAttemptedRemote(_ kind: CatalogKind) -> Bool {
         remoteItemsByKind[kind] != nil
+    }
+
+    /// Returns true when a clip references a filter/effect/transition missing from both built-in
+    /// presets and the loaded/cached remote catalog (e.g. after v1 items are unpublished or an empty
+    /// catalog response clears stale items). Ignores `"None"`, empty values, and custom `.cube` LUT paths.
+    func isAppliedPresetUnavailable(kind: CatalogKind, nameOrId: String?) -> Bool {
+        guard let raw = nameOrId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw != "None" else {
+            return false
+        }
+        if kind == .filter && (raw.hasPrefix("/") || raw.lowercased().hasSuffix(".cube")) {
+            return false
+        }
+        if Self.allCatalogItems.contains(where: { $0.kind == kind && $0.isBuiltIn && ($0.title == raw || $0.id == raw) }) {
+            return false
+        }
+        let remote = remoteItemsByKind[kind] ?? RemoteCatalogClient.loadCache(kind: kind)
+        if remote.contains(where: { $0.title == raw || $0.id == raw }) {
+            return false
+        }
+        return hasAttemptedRemote(kind) || !remote.isEmpty
+    }
+
+    func unavailableAppliedItems(for project: Project) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for clip in project.clips {
+            if isAppliedPresetUnavailable(kind: .filter, nameOrId: clip.filterPreset) {
+                let label = "Filter: \(clip.filterPreset)"
+                if seen.insert(label).inserted { out.append(label) }
+            }
+            if isAppliedPresetUnavailable(kind: .videoEffect, nameOrId: clip.effectKind) {
+                let label = "Effect: \(clip.effectKind)"
+                if seen.insert(label).inserted { out.append(label) }
+            }
+            if let tr = clip.transitionAfter, isAppliedPresetUnavailable(kind: .transition, nameOrId: tr) {
+                let label = "Transition: \(tr)"
+                if seen.insert(label).inserted { out.append(label) }
+            }
+        }
+        return out
     }
 
     /// Returns all unique API-sourced items currently loaded in memory or disk cache (zero static dummy items).

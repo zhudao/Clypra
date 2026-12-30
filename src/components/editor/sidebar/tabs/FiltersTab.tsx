@@ -14,9 +14,17 @@ import {
 import { DownloadIcon, FilterIcon, PlusIcon } from "@/components/ui/icons";
 import type { TabProps } from "../types";
 import { useProjectStore } from "@/store/projectStore";
+import { useTimelineStore } from "@/store/timelineStore";
+import { useUIStore } from "@/store/uiStore";
 import { FiltersApi } from "@/features/filters/api/filtersApi";
 import { filterCacheManager } from "@/features/filters/cache/filterCache";
 import type { FilterAsset } from "@/features/filters/types";
+import { isCatalogItemVisibleInEditor } from "@/lib/catalog/catalogAvailability";
+import {
+  getLocalFilterPresetsForCategory,
+  LOCAL_FILTER_CATEGORIES,
+} from "@/lib/catalog/localCatalogSlice";
+import { useFeatureFlag } from "@/core/config/featureFlags";
 import { useFavoritesStore } from "@/store/favoritesStore";
 
 type FilterCategory = string;
@@ -44,17 +52,8 @@ const FILTER_ICONS: Record<
 
 const DEFAULT_ICON = FilterIcon;
 
-const DEFAULT_FILTER_CATEGORIES = [
-  { id: "essentials", name: "Essentials" },
-  { id: "portrait", name: "Portrait" },
-  { id: "landscape", name: "Landscape" },
-  { id: "cinematic", name: "Cinematic" },
-  { id: "movies", name: "Movies" },
-  { id: "vintage", name: "Vintage" },
-  { id: "vibrant", name: "Vibrant" },
-  { id: "mono", name: "Mono" },
-  { id: "aesthetic", name: "Aesthetic" },
-  { id: "life", name: "Life" },
+const DEFAULT_FILTER_CATEGORIES: Array<{ id: string; name: string }> = [
+  ...LOCAL_FILTER_CATEGORIES,
 ];
 
 export const FiltersTab: React.FC<TabProps> = ({ onAddToTimeline }) => {
@@ -66,7 +65,36 @@ export const FiltersTab: React.FC<TabProps> = ({ onAddToTimeline }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const allowUnvalidated = useFeatureFlag("showUnvalidatedCatalogItems");
   const { favorites, toggleFavorite } = useFavoritesStore();
+  const selectedClipIds = useUIStore((s) => s.selectedClipIds);
+  const clips = useTimelineStore((s) => s.clips);
+  const mediaAssets = useProjectStore((s) => s.mediaAssets);
+
+  // Use the active/first visual clip's real thumbnail so filters preview on
+  // the user's actual footage (falls back to neutral coastal reference).
+  const activeMediaThumbnail = useMemo(() => {
+    const selectedVisual = clips.find(
+      (c) =>
+        selectedClipIds.includes(c.id) &&
+        (c.kind === "video" || c.kind === "image"),
+    );
+    const fallbackVisual = clips.find(
+      (c) => c.kind === "video" || c.kind === "image",
+    );
+    const targetClip = selectedVisual ?? fallbackVisual;
+    if (!targetClip) return "";
+    const asset = mediaAssets.find((a) => a.id === targetClip.mediaId);
+    const candidate = asset?.posterFrame || "";
+    if (
+      candidate.startsWith("data:") ||
+      candidate.startsWith("blob:") ||
+      candidate.startsWith("http")
+    ) {
+      return candidate;
+    }
+    return "";
+  }, [clips, selectedClipIds, mediaAssets]);
 
   // Initialize cache on mount
   useEffect(() => {
@@ -98,14 +126,21 @@ export const FiltersTab: React.FC<TabProps> = ({ onAddToTimeline }) => {
       setError(null);
 
       try {
-        const data = await FiltersApi.getByCategory(activeCategory);
-        setFilters(data);
+        const remote = await FiltersApi.getByCategory(activeCategory);
+        const local = getLocalFilterPresetsForCategory(activeCategory);
+        const seen = new Set(local.map((f) => f.id));
+        const merged = [...local, ...remote.filter((f) => !seen.has(f.id))];
+        setFilters(merged);
       } catch (err) {
         console.error(
           `[FiltersTab] Failed to load category ${activeCategory}:`,
           err,
         );
-        setError(err instanceof Error ? err.message : "Failed to load filters");
+        const local = getLocalFilterPresetsForCategory(activeCategory);
+        setFilters(local);
+        if (local.length === 0) {
+          setError(err instanceof Error ? err.message : "Failed to load filters");
+        }
       } finally {
         setLoading(false);
       }
@@ -118,6 +153,14 @@ export const FiltersTab: React.FC<TabProps> = ({ onAddToTimeline }) => {
   const filteredFilters = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return filters.filter((filter) => {
+      if (
+        !isCatalogItemVisibleInEditor(filter as any, {
+          isDev: import.meta.env.DEV,
+          allowUnvalidated,
+        })
+      ) {
+        return false;
+      }
       const matchesSearch =
         !query ||
         filter.name.toLowerCase().includes(query) ||
@@ -125,7 +168,7 @@ export const FiltersTab: React.FC<TabProps> = ({ onAddToTimeline }) => {
         filter.category.includes(query);
       return matchesSearch;
     });
-  }, [filters, searchQuery]);
+  }, [filters, searchQuery, allowUnvalidated]);
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-surface/5 select-none">
@@ -181,6 +224,7 @@ export const FiltersTab: React.FC<TabProps> = ({ onAddToTimeline }) => {
               <FilterCard
                 key={filter.id}
                 filter={filter}
+                samplePreviewSrc={activeMediaThumbnail}
                 isFavorite={favorites.includes(filter.id)}
                 onFavorite={(e) => {
                   e.stopPropagation();
@@ -204,6 +248,7 @@ const SkeletonCard = () => (
 
 interface FilterCardProps {
   filter: FilterAsset;
+  samplePreviewSrc?: string;
   isFavorite: boolean;
   onFavorite: (e: React.MouseEvent) => void;
   onAddToTimeline: (e: React.MouseEvent) => void;
@@ -211,6 +256,7 @@ interface FilterCardProps {
 
 const FilterCard: React.FC<FilterCardProps> = ({
   filter,
+  samplePreviewSrc,
   isFavorite,
   onFavorite,
   onAddToTimeline,
@@ -229,8 +275,9 @@ const FilterCard: React.FC<FilterCardProps> = ({
     });
   }, [filter.id]);
 
-  // Use filter-specific preview, or fallback to sample image for testing
-  const previewSrc = filter.thumbnail || "/filter-previews/sample.jpg";
+  // Use filter-specific preview, active clip's real frame, or neutral fallback landscape
+  const previewSrc =
+    filter.thumbnail || samplePreviewSrc || "/filter-previews/sample.jpg";
 
   // Apply CSS filter approximation based on filter ID for preview
   const getCSSFilterStyle = (filterId: string): React.CSSProperties => {

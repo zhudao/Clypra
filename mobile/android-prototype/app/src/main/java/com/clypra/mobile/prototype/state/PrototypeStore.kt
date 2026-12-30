@@ -140,6 +140,7 @@ class PrototypeStore {
     var catalogFailedKinds by mutableStateOf<Set<CatalogKind>>(emptySet())
     var isComparingOriginal by mutableStateOf(false)
     var favoriteFilterIds by mutableStateOf<Set<String>>(emptySet())
+    var bookmarkedCatalogKeys by mutableStateOf<Set<String>>(emptySet())
     var sourceRangeAsset by mutableStateOf<com.clypra.mobile.prototype.model.ProjectMediaAsset?>(null)
     var pendingLongVideoImport by mutableStateOf<PendingLongVideoImport?>(null)
     private var favPrefs: android.content.SharedPreferences? = null
@@ -183,8 +184,11 @@ class PrototypeStore {
     var isRecordingVoiceOver by mutableStateOf(false)
     var voiceOverSeconds by mutableDoubleStateOf(0.0)
 
-    // Toast + Telemetry HUD
+    // Toast + Telemetry HUD + Incoming share import state
     var toast by mutableStateOf<ToastMessage?>(null)
+    var isImportingSharedMedia by mutableStateOf(false)
+    var sharedImportLabel by mutableStateOf("Opening shared media…")
+    var skipInitialSplash by mutableStateOf(false)
     var fpsEstimate by mutableIntStateOf(60)
     var lastFrameMs by mutableFloatStateOf(8.2f)
 
@@ -306,6 +310,71 @@ class PrototypeStore {
             pendingImportAsOverlay = false
             activeSheet = EditorSheet.MEDIA_PICKER
         }
+    }
+
+    /**
+     * Opens media shared or opened from another app directly into a newly created project in the Editor,
+     * matching the first visual asset's aspect ratio and dismissing any prior modal/editor state safely.
+     */
+    fun openSharedMediaAssets(assets: List<MediaAsset>, totalRequested: Int = assets.size): Boolean {
+        val valid = assets.filterNot { it.isCorrupt }
+        if (valid.isEmpty()) {
+            showToast("Couldn't open shared media. File may be unavailable or unsupported.")
+            return false
+        }
+
+        if (activeProjectId != null) {
+            closeEditor()
+        }
+        showSpotlightSearch = false
+        showNewProjectSheet = false
+        projectMenuTarget = null
+        deleteProjectConfirmTarget = null
+        showDebugMenu = false
+
+        val primaryVisual = valid.firstOrNull { it.kind != MediaKind.AUDIO } ?: valid.first()
+        val aspect = when (primaryVisual.aspectLabel) {
+            "16:9", "9:16", "1:1", "21:9" -> primaryVisual.aspectLabel
+            else -> defaultAspect
+        }
+        val projectName = com.clypra.mobile.prototype.platform.RealMediaImporter
+            .suggestProjectName(primaryVisual.name, primaryVisual.kind)
+
+        createProject(name = projectName, aspectRatio = aspect, openPickerAfter = false)
+        importMediaAssets(valid, asOverlay = false)
+        selectedClipId = activeProject?.clips?.firstOrNull()?.id
+        playheadSec = 0.0
+
+        val skipped = (totalRequested - valid.size).coerceAtLeast(0)
+        val toastText = when {
+            valid.size == 1 && skipped == 0 -> "Opened \"$projectName\""
+            skipped == 0 -> "Opened ${valid.size} shared items"
+            else -> "Opened ${valid.size} shared item(s) ($skipped skipped)"
+        }
+        showToast(toastText)
+
+        appContext?.let { ctx ->
+            if (autoSaveEnabled) {
+                ProjectPersistence.save(
+                    ctx,
+                    PersistedAppState(
+                        darkTheme = darkTheme,
+                        defaultAspect = defaultAspect,
+                        defaultFps = defaultFps,
+                        previewQuality = previewQuality,
+                        proxyEditingEnabled = proxyEditingEnabled,
+                        autoSaveEnabled = autoSaveEnabled,
+                        projects = projects,
+                        magneticSnapEnabled = scenario.magneticSnapEnabled,
+                        hapticsEnabled = scenario.hapticsEnabled,
+                        reduceMotion = scenario.reduceMotion,
+                        isOnline = scenario.isOnline,
+                        themeTransitionStyle = themeTransitionStyle.name
+                    )
+                )
+            }
+        }
+        return true
     }
 
     fun duplicateProject(project: Project) {
@@ -1524,6 +1593,9 @@ class PrototypeStore {
                 updateSelectedColorAndEffect(effectKind = item.title)
                 showToast("Applied effect: ${item.title}")
             }
+            CatalogKind.BODY_EFFECT -> {
+                showToast("${item.title} requires an on-device subject matte (coming soon on mobile)")
+            }
             CatalogKind.TRANSITION -> {
                 val target = selectedClip ?: activeProject?.clips?.firstOrNull { it.kind == ClipKind.VIDEO }
                 if (target == null) {
@@ -1732,13 +1804,40 @@ class PrototypeStore {
     fun attachFavoritePrefs(context: android.content.Context) {
         val prefs = context.getSharedPreferences("clypra_ui_prefs", android.content.Context.MODE_PRIVATE)
         favPrefs = prefs
-        favoriteFilterIds = prefs.getStringSet("fav_filters", emptySet())?.toSet() ?: emptySet()
+        val savedFilters = prefs.getStringSet("fav_filters", emptySet())?.toSet() ?: emptySet()
+        favoriteFilterIds = savedFilters
+        val savedBookmarks = prefs.getStringSet("bookmarked_catalog_keys", emptySet())?.toMutableSet() ?: mutableSetOf()
+        savedFilters.forEach { savedBookmarks.add(bookmarkKey(CatalogKind.FILTER, it)) }
+        bookmarkedCatalogKeys = savedBookmarks
+    }
+
+    fun bookmarkKey(kind: CatalogKind, id: String): String = "${kind.name}:$id"
+
+    fun isBookmarked(item: CatalogItem): Boolean =
+        bookmarkKey(item.kind, item.id) in bookmarkedCatalogKeys ||
+            (item.kind == CatalogKind.FILTER && item.id in favoriteFilterIds)
+
+    fun toggleBookmark(item: CatalogItem) {
+        val key = bookmarkKey(item.kind, item.id)
+        val next = if (key in bookmarkedCatalogKeys) bookmarkedCatalogKeys - key else bookmarkedCatalogKeys + key
+        bookmarkedCatalogKeys = next
+        favPrefs?.edit()?.putStringSet("bookmarked_catalog_keys", next)?.apply()
+        if (item.kind == CatalogKind.FILTER) {
+            val nextFilters = if (key in next) favoriteFilterIds + item.id else favoriteFilterIds - item.id
+            favoriteFilterIds = nextFilters
+            favPrefs?.edit()?.putStringSet("fav_filters", nextFilters)?.apply()
+        }
+        showToast(if (key in next) "Bookmarked ${item.title}" else "Removed bookmark")
     }
 
     fun toggleFavoriteFilter(id: String) {
         val next = if (id in favoriteFilterIds) favoriteFilterIds - id else favoriteFilterIds + id
         favoriteFilterIds = next
         favPrefs?.edit()?.putStringSet("fav_filters", next)?.apply()
+        val key = bookmarkKey(CatalogKind.FILTER, id)
+        val nextBm = if (id in next) bookmarkedCatalogKeys + key else bookmarkedCatalogKeys - key
+        bookmarkedCatalogKeys = nextBm
+        favPrefs?.edit()?.putStringSet("bookmarked_catalog_keys", nextBm)?.apply()
     }
 
     fun updateSelectedAnimation(

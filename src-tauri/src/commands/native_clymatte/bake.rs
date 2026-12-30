@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,6 +64,7 @@ pub(crate) fn active_bake_count() -> usize {
 /// Return the current lifecycle state for a clip bake without waiting on the
 /// background task. The performance driver uses this to poll a release build
 /// instead of holding an HTTP request open for the whole bake.
+#[cfg(all(not(debug_assertions), feature = "perf-driver"))]
 pub(crate) fn active_bake_status(clip_id: &str) -> serde_json::Value {
     match ACTIVE_BAKE_TASKS.get(clip_id) {
         Some(entry) => serde_json::json!({
@@ -266,8 +266,9 @@ fn build_profile_snapshot() -> serde_json::Value {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    Command::new(program)
+    crate::process_util::hidden_command(program)
         .args(args)
         .output()
         .ok()
@@ -325,14 +326,14 @@ fn runtime_environment_snapshot() -> serde_json::Value {
                     part.trim_end_matches('%').parse::<f64>().ok()
                 })
             }));
-        return serde_json::json!({
+        serde_json::json!({
             "power_source": power_source,
             "battery_level_percent": battery_level_percent,
             "low_power_mode": low_power_mode,
             "thermal_state": thermal_state,
             "load_1m": load_1m,
             "memory_pressure_free_percent": memory_pressure_free_percent,
-        });
+        })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -460,8 +461,29 @@ impl ResumedBakeState {
     }
 }
 
+
+#[cfg(any(debug_assertions, feature = "devlog"))]
+#[inline]
+fn bake_dev_log_push_json(
+    cat: crate::diagnostics::dev_log_categories::DevLogCategory,
+    level: crate::diagnostics::dev_log_categories::DevLogLevel,
+    msg: &'static str,
+    fields: serde_json::Value,
+) {
+    crate::diagnostics::dev_log::push_json(cat, level, msg, fields);
+}
+
+#[cfg(not(any(debug_assertions, feature = "devlog")))]
+#[inline]
+fn bake_dev_log_push_json(
+    _cat: crate::diagnostics::dev_log_categories::DevLogCategory,
+    _level: crate::diagnostics::dev_log_categories::DevLogLevel,
+    _msg: &'static str,
+    _fields: serde_json::Value,
+) {}
+
 fn emit_resume_rejected(clip_id: &str, reason: &str, detail: serde_json::Value) {
-    crate::diagnostics::dev_log::push_json(
+    bake_dev_log_push_json(
         crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
         crate::diagnostics::dev_log_categories::DevLogLevel::Warn,
         "clymatte:bake-resume-rejected",
@@ -664,7 +686,7 @@ fn create_or_resume_writer(
         coverage_min: journal.coverage_min,
         coverage_max: journal.coverage_max,
     };
-    crate::diagnostics::dev_log::push_json(
+    bake_dev_log_push_json(
         crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
         crate::diagnostics::dev_log_categories::DevLogLevel::Info,
         "clymatte:bake-resume-accepted",
@@ -2003,7 +2025,7 @@ pub async fn clymatte_benchmark_engine(
         "modnet" => "modnet",
         _ => "unknown",
     };
-    crate::diagnostics::dev_log::push_json(
+    bake_dev_log_push_json(
         crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
         crate::diagnostics::dev_log_categories::DevLogLevel::Info,
         "clymatte:benchmark-complete",
@@ -2787,7 +2809,6 @@ fn emit_bake_progress(
     stage: impl Into<String>,
 ) {
     let stage = stage.into();
-    let elapsed_ms = elapsed_ms;
     let _ = app.emit(
         "clymatte-progress",
         ClymatteProgressPayload {
@@ -2801,7 +2822,7 @@ fn emit_bake_progress(
             coverage: None,
         },
     );
-    crate::diagnostics::dev_log::push_json(
+    bake_dev_log_push_json(
         crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
         crate::diagnostics::dev_log_categories::DevLogLevel::Info,
         "clymatte:bake-progress",
@@ -2814,7 +2835,7 @@ fn emit_bake_progress(
         }),
     );
     if stage == "cancelled" {
-        crate::diagnostics::dev_log::push_json(
+        bake_dev_log_push_json(
             crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
             crate::diagnostics::dev_log_categories::DevLogLevel::Warn,
             "clymatte:bake-cancel",
@@ -2837,7 +2858,7 @@ fn emit_bake_failure(
     error: &str,
 ) {
     log::error!("[ClymatteBake] {stage}: {error}");
-    crate::diagnostics::dev_log::push_json(
+    bake_dev_log_push_json(
         crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
         crate::diagnostics::dev_log_categories::DevLogLevel::Error,
         "clymatte:bake-fail",
@@ -2880,7 +2901,7 @@ fn emit_structured_decoder_failure(
         object.insert("frame_index".to_string(), serde_json::json!(frame_index));
         object.insert("requested_pts".to_string(), serde_json::json!(requested_pts));
     }
-    crate::diagnostics::dev_log::push_json(
+    bake_dev_log_push_json(
         crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
         crate::diagnostics::dev_log_categories::DevLogLevel::Error,
         "clymatte:bake-decoder-failure",
@@ -3431,7 +3452,7 @@ pub async fn clymatte_bake_clip(
             .as_ref()
             .map(|identity| identity.quality_profile.clone())
             .unwrap_or_else(|| "unspecified".to_string());
-        crate::diagnostics::dev_log::push_json(
+        bake_dev_log_push_json(
             crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
             crate::diagnostics::dev_log_categories::DevLogLevel::Info,
             "clymatte:bake-start",
@@ -3571,10 +3592,10 @@ pub async fn clymatte_bake_clip(
                                 &request.clip_id,
                                 started_at,
                                 frame_idx,
-                                (current_time_secs * fps as f64) as i64,
+                                (current_time_secs * fps) as i64,
                                 failure,
                             );
-                            crate::diagnostics::dev_log::push_json(
+                            bake_dev_log_push_json(
                                 crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
                                 crate::diagnostics::dev_log_categories::DevLogLevel::Warn,
                                 "clymatte:bake-sequential-fallback",
@@ -3588,7 +3609,7 @@ pub async fn clymatte_bake_clip(
                             guard.reset_sequential_reader_for_legacy_fallback();
                             legacy_fallback_active = true;
                             sequential_fallback_used = true;
-                            crate::diagnostics::dev_log::push_json(
+                            bake_dev_log_push_json(
                                 crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
                                 crate::diagnostics::dev_log_categories::DevLogLevel::Error,
                                 "clymatte:bake-legacy-fallback-active",
@@ -3644,7 +3665,7 @@ pub async fn clymatte_bake_clip(
                                 &request.clip_id,
                                 started_at,
                                 frame_idx,
-                                (current_time_secs * fps as f64) as i64,
+                                (current_time_secs * fps) as i64,
                                 guard.take_sequential_failure(),
                             );
                             emit_bake_failure(
@@ -3665,7 +3686,7 @@ pub async fn clymatte_bake_clip(
                                 &request.clip_id,
                                 started_at,
                                 frame_idx,
-                                (current_time_secs * fps as f64) as i64,
+                                (current_time_secs * fps) as i64,
                                 guard.take_sequential_failure(),
                             );
                             emit_bake_failure(
@@ -3947,7 +3968,7 @@ pub async fn clymatte_bake_clip(
             0.0
         };
         let estimated_ms = conservative_bake_estimate_ms(duration, &engine, width, height);
-        crate::diagnostics::dev_log::push_json(
+        bake_dev_log_push_json(
             crate::diagnostics::dev_log_categories::DevLogCategory::Preview,
             crate::diagnostics::dev_log_categories::DevLogLevel::Info,
             "clymatte:bake-complete",
