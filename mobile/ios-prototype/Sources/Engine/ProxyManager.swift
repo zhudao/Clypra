@@ -22,8 +22,8 @@ final class ProxyManager: ObservableObject {
     private init() {}
 
     nonisolated private static var staticProxyDirectory: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = docs.appendingPathComponent("proxies", isDirectory: true)
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let dir = caches.appendingPathComponent("proxies", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -65,6 +65,16 @@ final class ProxyManager: ObservableObject {
             let s = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             return sum + Int64(s)
         }
+    }
+
+    func isProxyActiveForProject(_ project: Project) -> Bool {
+        for clip in project.clips where clip.kind == .video {
+            guard let path = clip.mediaAssetId, path.hasPrefix("/") else { continue }
+            let pf = proxyFile(for: path)
+            let size = ((try? FileManager.default.attributesOfItem(atPath: pf.path)[.size]) as? NSNumber)?.int64Value ?? 0
+            if size > 8192 { return true }
+        }
+        return false
     }
 
     func clearAll() {

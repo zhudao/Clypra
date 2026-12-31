@@ -148,7 +148,7 @@ struct ExportFlowView: View {
             isThermalThrottled: device.isThermalThrottled,
             supports4k60: device.supports4k60,
             supportsHevc: device.supportsHevc,
-            isOnline: store.scenario.isOnline,
+            isOnline: store.effectiveIsOnline,
             osLabel: device.osLabel,
             deviceLabel: device.deviceLabel
         )
@@ -217,7 +217,7 @@ struct ExportFlowView: View {
         }
         .interactiveDismissDisabled(store.exportStage == .running)
         .onAppear {
-            device = VideoExportEngine.inspectDevice(isOnline: store.scenario.isOnline)
+            device = VideoExportEngine.inspectDevice(isOnline: store.effectiveIsOnline)
             if let proj = proj, store.exportConfig.customFileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 store.exportConfig.customFileName = ExportPreflight.sanitizeExportFileName("", fallback: proj.name)
             }
@@ -1338,6 +1338,8 @@ struct ExportFlowView: View {
             VideoExportEngine.shared.exportProject(
                 proj,
                 config: store.exportConfig,
+                isOnline: store.effectiveIsOnline,
+                unavailableEffects: store.catalogRepo.unavailableAppliedItems(for: proj),
                 onProgress: { prog, label in
                     store.exportProgress = Double(prog)
                     store.exportStageLabel = label
@@ -1380,7 +1382,7 @@ struct ExportFlowView: View {
             ?? proj.clips.first(where: { $0.filterPreset != "None" && !$0.filterPreset.isEmpty }) {
             out.append("LUT: \(friendlyLutLabel(lutClip.filterPreset))")
         }
-        let fxCount = proj.clips.filter { $0.effectKind != "None" && !$0.effectKind.isEmpty }.count
+        let fxCount = proj.clips.filter { ($0.effectKind != "None" && !$0.effectKind.isEmpty) || !($0.bodyEffectKind?.isEmpty ?? true) }.count
         if fxCount > 0 { out.append("FX (\(fxCount))") }
         let textCount = proj.clips.filter { $0.kind == .text }.count
         if textCount > 0 { out.append("Text (\(textCount))") }

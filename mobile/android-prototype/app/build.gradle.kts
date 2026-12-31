@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.clypra.mobile.prototype"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         val sharedVersionFile = rootProject.file("../VERSION")
@@ -15,11 +15,23 @@ android {
         } else {
             "0.1.0"
         }
-        applicationId = "com.clypra.mobile.prototype"
+        applicationId = "com.clypra.mobile"
         minSdk = 24
-        targetSdk = 34
+        targetSdk = 36
         versionCode = System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull()?.takeIf { it > 0 } ?: 1
         versionName = sharedVersion
+    }
+
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("web") {
+            dimension = "distribution"
+            buildConfigField("boolean", "SELF_UPDATE_ENABLED", "true")
+        }
+        create("play") {
+            dimension = "distribution"
+            buildConfigField("boolean", "SELF_UPDATE_ENABLED", "false")
+        }
     }
 
     val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
@@ -76,4 +88,5 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.animation:animation")
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 }

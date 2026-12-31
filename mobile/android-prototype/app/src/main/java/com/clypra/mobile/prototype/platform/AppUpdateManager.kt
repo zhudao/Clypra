@@ -146,11 +146,11 @@ object AppUpdateManager {
                 val version = currentVersion()
                 val rawJson = fetchTextIfOk(PRIMARY_URL) ?: fetchTextIfOk(FALLBACK_URL)
                 if (rawJson == null) {
-                    cleanupStaleDownloads(appCtx, keepVersion = null)
                     mainHandler.post {
-                        status = if (silent) MobileUpdateStatus.UP_TO_DATE else MobileUpdateStatus.UP_TO_DATE
-                        updateInfo = null
-                        errorMessage = null
+                        if (!silent) {
+                            status = MobileUpdateStatus.ERROR
+                            errorMessage = "Could not check for updates — check your connection."
+                        }
                     }
                     return@execute
                 }
@@ -167,7 +167,7 @@ object AppUpdateManager {
                     return@execute
                 }
 
-                val cached = existingValidApk(appCtx, parsed)
+                val cached = if (BuildConfig.SELF_UPDATE_ENABLED) existingValidApk(appCtx, parsed) else null
                 if (cached != null) {
                     mainHandler.post {
                         updateInfo = parsed
@@ -186,7 +186,7 @@ object AppUpdateManager {
                     errorMessage = null
                 }
 
-                if (autoDownload && parsed.apkUrl != null) {
+                if (BuildConfig.SELF_UPDATE_ENABLED && autoDownload && parsed.apkUrl != null) {
                     startDownload(appCtx, parsed)
                 }
             } catch (t: Throwable) {
@@ -206,7 +206,7 @@ object AppUpdateManager {
 
     fun retryDownload(context: Context) {
         val info = updateInfo ?: return
-        if (info.apkUrl == null) {
+        if (!BuildConfig.SELF_UPDATE_ENABLED || info.apkUrl == null) {
             openStoreOrInstall(context)
             return
         }
@@ -214,6 +214,7 @@ object AppUpdateManager {
     }
 
     private fun startDownload(appCtx: Context, info: MobileUpdateInfo) {
+        if (!BuildConfig.SELF_UPDATE_ENABLED) return
         val apkUrl = info.apkUrl ?: return
         if (downloadRunning) return
         downloadRunning = true
@@ -228,9 +229,12 @@ object AppUpdateManager {
             val safeVer = info.version.replace(Regex("[^a-zA-Z0-9._-]"), "_")
             val target = File(dir, "clypra-$safeVer.apk")
             val tmp = File(dir, "clypra-$safeVer.apk.tmp")
+            var conn: HttpURLConnection? = null
             try {
+                val expectedSha = info.sha256?.trim()?.lowercase()?.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+                    ?: error("Update manifest is missing a valid SHA-256 checksum")
                 if (tmp.exists()) tmp.delete()
-                val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 15_000
                     readTimeout = 30_000
                     instanceFollowRedirects = true
@@ -243,7 +247,7 @@ object AppUpdateManager {
                 if (totalBytes > MAX_APK_BYTES) {
                     error("Update package exceeds maximum allowed size")
                 }
-                val digest = if (info.sha256 != null) MessageDigest.getInstance("SHA-256") else null
+                val digest = MessageDigest.getInstance("SHA-256")
                 var downloaded = 0L
                 var lastPct = -1
                 conn.inputStream.use { inp ->
@@ -255,7 +259,7 @@ object AppUpdateManager {
                             downloaded += n
                             if (downloaded > MAX_APK_BYTES) error("Update package exceeds maximum allowed size")
                             out.write(buf, 0, n)
-                            digest?.update(buf, 0, n)
+                            digest.update(buf, 0, n)
                             if (totalBytes > 0L) {
                                 val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
                                 if (pct != lastPct) {
@@ -266,15 +270,13 @@ object AppUpdateManager {
                         }
                     }
                 }
-                conn.disconnect()
 
-                if (digest != null && info.sha256 != null) {
-                    val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (!actual.equals(info.sha256, ignoreCase = true)) {
-                        runCatching { tmp.delete() }
-                        error("Update checksum verification failed")
-                    }
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!actual.equals(expectedSha, ignoreCase = true)) {
+                    error("Update checksum verification failed")
                 }
+
+                verifyApkSigningCertificate(appCtx, tmp)
 
                 if (target.exists()) target.delete()
                 if (!tmp.renameTo(target)) {
@@ -296,8 +298,38 @@ object AppUpdateManager {
                     errorMessage = t.message ?: "Failed to download update"
                 }
             } finally {
+                runCatching { conn?.disconnect() }
                 downloadRunning = false
             }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun verifyApkSigningCertificate(context: Context, apkFile: File) {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            android.content.pm.PackageManager.GET_SIGNATURES
+        }
+        val installedInfo = pm.getPackageInfo(context.packageName, flags)
+        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            ?: error("Downloaded update package is invalid")
+        fun certDigests(info: android.content.pm.PackageInfo): Set<String> {
+            val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val si = info.signingInfo ?: return emptySet()
+                if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+            } else {
+                info.signatures
+            } ?: return emptySet()
+            return sigs.map { sig ->
+                MessageDigest.getInstance("SHA-256").digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+            }.toSet()
+        }
+        val installedCerts = certDigests(installedInfo)
+        val archiveCerts = certDigests(archiveInfo)
+        if (installedCerts.isEmpty() || archiveCerts.isEmpty() || installedCerts.intersect(archiveCerts).isEmpty()) {
+            error("Update package signing certificate does not match installed app")
         }
     }
 
@@ -305,7 +337,7 @@ object AppUpdateManager {
     fun openStoreOrInstall(context: Context): String? {
         val info = updateInfo ?: return null
         val apk = downloadedApkFile
-        if (status == MobileUpdateStatus.DOWNLOADED && apk != null && apk.exists()) {
+        if (BuildConfig.SELF_UPDATE_ENABLED && status == MobileUpdateStatus.DOWNLOADED && apk != null && apk.exists()) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
                 val permIntent = Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,

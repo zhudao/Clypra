@@ -33,12 +33,25 @@ data class PersistedAppState(
 object ProjectPersistence {
     private const val FILE_NAME = "clypra_state.json"
 
-    /** Pure atomic writer that preserves the previous non-empty file as `<name>.bak`. */
-    fun writeAtomicWithBackup(dest: File, payload: String, backup: File = File(dest.parentFile, "${dest.name}.bak")) {
+    /**
+     * Pure atomic writer that preserves the previous non-empty file as `<name>.bak`.
+     * When `preserveBackup` is false (e.g., saving right after backup recovery), `<name>.bak`
+     * is left untouched so a corrupt primary never overwrites the last known-good backup.
+     */
+    fun writeAtomicWithBackup(
+        dest: File,
+        payload: String,
+        backup: File = File(dest.parentFile, "${dest.name}.bak"),
+        preserveBackup: Boolean = true
+    ) {
         dest.parentFile?.mkdirs()
         val tmp = File(dest.parentFile, "${dest.name}.tmp")
-        tmp.writeText(payload)
-        if (dest.exists() && dest.length() > 0L) {
+        java.io.FileOutputStream(tmp).use { fos ->
+            fos.write(payload.toByteArray(Charsets.UTF_8))
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        if (preserveBackup && dest.exists() && dest.length() > 0L) {
             runCatching {
                 val bakTmp = File(dest.parentFile, "${backup.name}.tmp")
                 dest.copyTo(bakTmp, overwrite = true)
@@ -49,7 +62,11 @@ object ProjectPersistence {
             }
         }
         if (!tmp.renameTo(dest)) {
-            dest.writeText(payload)
+            java.io.FileOutputStream(dest).use { fos ->
+                fos.write(payload.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
             tmp.delete()
         }
     }
@@ -71,7 +88,7 @@ object ProjectPersistence {
         return null
     }
 
-    fun save(context: Context, state: PersistedAppState) {
+    fun save(context: Context, state: PersistedAppState, preserveBackup: Boolean = true) {
         runCatching {
             val root = JSONObject().apply {
                 put("version", 3)
@@ -91,7 +108,7 @@ object ProjectPersistence {
                 })
             }
             val dest = File(context.filesDir, FILE_NAME)
-            writeAtomicWithBackup(dest, root.toString())
+            writeAtomicWithBackup(dest, root.toString(), preserveBackup = preserveBackup)
         }
     }
 
@@ -102,7 +119,7 @@ object ProjectPersistence {
         val fileModMs = (if (file.exists()) file.lastModified() else backup.lastModified()).takeIf { it > 0L }
         val thumbsDir = File(context.filesDir, "project_thumbs")
         fun thumbnailModMs(projectId: String): Long? {
-            val safe = projectId.replace("/", "_")
+            val safe = projectId.replace(Regex("[^a-zA-Z0-9._-]+"), "_")
             for (name in listOf("$safe.v2.jpg", "$safe.jpg")) {
                 val f = File(thumbsDir, name)
                 if (f.exists()) {
@@ -154,7 +171,7 @@ object ProjectPersistence {
         val (loaded, needsUpgrade) = decoded.first
         val recoveredFromBackup = decoded.second
         if (needsUpgrade || recoveredFromBackup) {
-            save(context, loaded)
+            save(context, loaded, preserveBackup = !recoveredFromBackup)
         }
         return loaded
     }
@@ -317,6 +334,7 @@ object ProjectPersistence {
         put("vignette", c.vignette.toDouble())
         put("grainIntensity", c.grainIntensity.toDouble())
         put("effectKind", c.effectKind)
+        put("bodyEffectKind", c.bodyEffectKind ?: JSONObject.NULL)
         put("transitionAfter", c.transitionAfter ?: JSONObject.NULL)
         put("catalogRevisionId", c.catalogRevisionId ?: JSONObject.NULL)
         put("catalogContentHash", c.catalogContentHash ?: JSONObject.NULL)
@@ -333,6 +351,10 @@ object ProjectPersistence {
         })
     }
 
+    /** `org.json.JSONObject.optString` returns literal `"null"` when a key exists with value `JSONObject.NULL`. */
+    private fun JSONObject.optStringSafe(key: String, fallback: String): String =
+        if (isNull(key)) fallback else optString(key, fallback)
+
     private fun decodeClip(o: JSONObject): Clip {
         val kfArr = o.optJSONArray("keyframes") ?: JSONArray()
         val rawAssetId = if (o.isNull("mediaAssetId")) null else o.optString("mediaAssetId", "")
@@ -342,7 +364,7 @@ object ProjectPersistence {
             trackId = o.getString("trackId"),
             mediaAssetId = rawAssetId?.ifBlank { null },
             kind = runCatching { ClipKind.valueOf(o.getString("kind")) }.getOrDefault(ClipKind.VIDEO),
-            name = o.optString("name", "Clip"),
+            name = o.optStringSafe("name", "Clip"),
             startTimeSec = o.optDouble("startTimeSec", 0.0),
             durationSec = o.optDouble("durationSec", 3.0),
             trimStartSec = o.optDouble("trimStartSec", 0.0),
@@ -356,24 +378,24 @@ object ProjectPersistence {
             rotationDeg = o.optDouble("rotationDeg", 0.0).toFloat(),
             flipX = o.optBoolean("flipX", false),
             flipY = o.optBoolean("flipY", false),
-            blendMode = o.optString("blendMode", "Normal"),
-            fitMode = o.optString("fitMode", "Fit"),
+            blendMode = o.optStringSafe("blendMode", "Normal"),
+            fitMode = o.optStringSafe("fitMode", "Fit"),
             colorSeedHex = o.optLong("colorSeedHex", 0xFF28477F),
-            aspectLabel = o.optString("aspectLabel", "9:16"),
-            textContent = o.optString("textContent", ""),
-            textStyle = o.optString("textStyle", "Plain"),
+            aspectLabel = o.optStringSafe("aspectLabel", "9:16"),
+            textContent = o.optStringSafe("textContent", ""),
+            textStyle = o.optStringSafe("textStyle", "Plain"),
             textColorHex = o.optLong("textColorHex", 0xFFFFFFFF),
             textBgEnabled = o.optBoolean("textBgEnabled", false),
             textFontSize = o.optDouble("textFontSize", 22.0).toFloat(),
-            textAlign = o.optString("textAlign", "center"),
-            textEffectStyle = o.optString("textEffectStyle", "none"),
-            textSubtitle = o.optString("textSubtitle", ""),
+            textAlign = o.optStringSafe("textAlign", "center"),
+            textEffectStyle = o.optStringSafe("textEffectStyle", "none"),
+            textSubtitle = o.optStringSafe("textSubtitle", ""),
             textTemplateId = if (o.isNull("textTemplateId")) null else o.optString("textTemplateId").ifBlank { null },
             textTemplateSpecJson = if (o.isNull("textTemplateSpecJson")) null else o.optString("textTemplateSpecJson").ifBlank { null },
             textTemplateControlsJson = if (o.isNull("textTemplateControlsJson")) null else o.optString("textTemplateControlsJson").ifBlank { null },
             textEffectSpecJson = if (o.isNull("textEffectSpecJson")) null else o.optString("textEffectSpecJson").ifBlank { null },
             captionStyleJson = if (o.isNull("captionStyleJson")) null else o.optString("captionStyleJson").ifBlank { null },
-            textValign = o.optString("textValign", "center"),
+            textValign = o.optStringSafe("textValign", "center"),
             textLetterSpacing = o.optDouble("textLetterSpacing", 0.0).toFloat(),
             textStrokeWidth = o.optDouble("textStrokeWidth", 0.0).toFloat(),
             textStrokeColorHex = o.optLong("textStrokeColorHex", 0xFF000000),
@@ -388,7 +410,7 @@ object ProjectPersistence {
             fadeInSec = o.optDouble("fadeInSec", 0.0).toFloat().coerceAtLeast(0f),
             fadeOutSec = o.optDouble("fadeOutSec", 0.0).toFloat().coerceAtLeast(0f),
             pan = o.optDouble("pan", 0.0).toFloat().coerceIn(-1f, 1f),
-            filterPreset = o.optString("filterPreset", "None"),
+            filterPreset = o.optStringSafe("filterPreset", "None"),
             filterIntensity = o.optDouble("filterIntensity", 1.0).toFloat().coerceIn(0f, 1f),
             exposure = o.optDouble("exposure", 0.0).toFloat(),
             contrast = o.optDouble("contrast", 1.0).toFloat(),
@@ -398,7 +420,8 @@ object ProjectPersistence {
             brightness = o.optDouble("brightness", 0.0).toFloat().coerceIn(-1f, 1f),
             vignette = o.optDouble("vignette", 0.0).toFloat().coerceIn(0f, 1f),
             grainIntensity = o.optDouble("grainIntensity", 0.0).toFloat().coerceIn(0f, 1f),
-            effectKind = o.optString("effectKind", "None"),
+            effectKind = o.optStringSafe("effectKind", "None"),
+            bodyEffectKind = if (o.isNull("bodyEffectKind")) null else o.optString("bodyEffectKind"),
             transitionAfter = if (o.isNull("transitionAfter")) null else o.optString("transitionAfter"),
             catalogRevisionId = if (o.isNull("catalogRevisionId")) null else o.optString("catalogRevisionId"),
             catalogContentHash = if (o.isNull("catalogContentHash")) null else o.optString("catalogContentHash"),

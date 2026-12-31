@@ -32,8 +32,10 @@ object SceneJsonBuilder {
         val trackOrder = TimelineRules.layerZIndexMap(project.tracks)
         val outSpec = TimelineRules.previewOutputSize(project.width, project.height, previewQuality)
 
+        val hiddenTracks = project.tracks.filter { it.hidden }.map { it.id }.toSet()
         val activeVisuals = project.clips
             .filter { c ->
+                c.trackId !in hiddenTracks &&
                 (c.kind == ClipKind.VIDEO || c.kind == ClipKind.IMAGE) &&
                     timeSec >= c.startTimeSec &&
                     (timeSec < c.startTimeSec + c.durationSec ||
@@ -105,8 +107,10 @@ object SceneJsonBuilder {
     }
 
     fun hasRenderableVisual(project: Project, timeSec: Double): Boolean {
+        val hiddenTracks = project.tracks.filter { it.hidden }.map { it.id }.toSet()
         return project.clips.any { c ->
-            val active = (c.kind == ClipKind.VIDEO || c.kind == ClipKind.IMAGE) &&
+            val active = c.trackId !in hiddenTracks &&
+                (c.kind == ClipKind.VIDEO || c.kind == ClipKind.IMAGE) &&
                 timeSec >= c.startTimeSec &&
                 (timeSec < c.startTimeSec + c.durationSec ||
                     (project.totalDurationSec > 0 &&
@@ -134,7 +138,8 @@ object SceneJsonBuilder {
         liveTransform: LiveElementTransform? = null
     ): String? {
         val clipLocalSec = (timeSec - clip.startTimeSec).coerceAtLeast(0.0)
-        val localSec = if (clip.kind == ClipKind.IMAGE) 0.0 else (clipLocalSec + clip.trimStartSec).coerceAtLeast(0.0)
+        val effSpeed = clip.speed.toDouble().coerceAtLeast(0.1)
+        val localSec = if (clip.kind == ClipKind.IMAGE) 0.0 else (clipLocalSec * effSpeed + clip.trimStartSec).coerceAtLeast(0.0)
         val clipTicks = (localSec * 1_000_000.0).toLong()
         val clipFrame = (localSec * project.fps).toInt()
         val kf = TimelineRules.evaluateClipTransform(clip, clipLocalSec)
@@ -197,11 +202,21 @@ object SceneJsonBuilder {
         var gray = 0f
         var vig = clip.vignette
         var grain = clip.grainIntensity
+        var grainSize = 0f
         var blurStr = 0f
         var blurRad = 0f
         var glow = 0f
         var hueRotate = 0f
         var pixelateSize = 0f
+        var rgbSplitX = 0f
+        var rgbSplitY = 0f
+        var chromaticAmount = 0f
+        var chromaticAngle = 0f
+        var chromaticFeather = 0f
+        var glitchIntensity = 0f
+        var glitchTime = 0f
+        var glitchSlices = 0f
+        var glitchColorShift = 0f
         val (activeFilterPreset, t) = TimelineRules.effectiveFilter(clip, project.tracks, project.clips, timeSec)
 
         if (t > 0.001f) {
@@ -228,6 +243,7 @@ object SceneJsonBuilder {
         val effectParams = catalogRepo?.resolveParams(CatalogKind.VIDEO_EFFECT, clip.effectKind)
         if (effectParams != null) {
             (effectParams["grain_intensity"] ?: effectParams["grainIntensity"])?.let { grain = max(grain, it.toFloat()) }
+            (effectParams["grain_size"] ?: effectParams["grainSize"])?.let { grainSize = max(grainSize, it.toFloat()) }
             effectParams["vignette"]?.let { vig = max(vig, it.toFloat()) }
             (effectParams["blur_strength"] ?: effectParams["blurStrength"])?.let { blurStr = max(blurStr, it.toFloat()) }
             (effectParams["blur_radius"] ?: effectParams["blurRadius"])?.let { blurRad = max(blurRad, it.toFloat()) }
@@ -244,6 +260,19 @@ object SceneJsonBuilder {
             (effectParams["pixelateSize"] ?: effectParams["pixelate_size"])?.let { raw ->
                 val intensity = (effectParams["intensity"]?.toFloat() ?: 1.0f).coerceIn(0f, 1f)
                 pixelateSize = max(pixelateSize, if (intensity > 0f) 1f + (raw.toFloat() - 1f) * intensity else 0f)
+            }
+            (effectParams["rgb_split_x"] ?: effectParams["splitX"] ?: effectParams["split_x"])?.let { rgbSplitX = max(rgbSplitX, it.toFloat()) }
+            (effectParams["rgb_split_y"] ?: effectParams["splitY"] ?: effectParams["split_y"])?.let { rgbSplitY = max(rgbSplitY, it.toFloat()) }
+            effectParams["amount"]?.let {
+                chromaticAmount = max(chromaticAmount, it.toFloat())
+                chromaticAngle = effectParams["angleDegrees"]?.toFloat() ?: 0f
+                chromaticFeather = (effectParams["edgeFeather"]?.toFloat() ?: 0.75f).coerceIn(0f, 1f)
+            }
+            (effectParams["glitchIntensity"] ?: effectParams["glitch_intensity"])?.let {
+                glitchIntensity = max(glitchIntensity, it.toFloat())
+                glitchTime = timeSec.toFloat().coerceAtLeast(0f)
+                glitchSlices = (effectParams["sliceCount"] ?: effectParams["slice_count"])?.toFloat() ?: 18f
+                glitchColorShift = ((effectParams["colorShift"] ?: effectParams["color_shift"])?.toFloat() ?: 0.4f).coerceIn(0f, 2f)
             }
         } else {
             when (clip.effectKind) {
@@ -263,8 +292,8 @@ object SceneJsonBuilder {
 
         return String.format(
             Locale.US,
-            """{"exposure":%.3f,"contrast":%.3f,"saturation":%.3f,"temperature":%.3f,"tint":%.3f,"brightness":%.3f,"sepia":%.3f,"grayscale":%.3f,"hueRotate":%.3f,"vignette":%.3f,"grainIntensity":%.3f,"blurStrength":%.3f,"blurRadius":%.3f,"glowStrength":%.3f,"pixelateSize":%.3f%s}""",
-            exp, con, sat, temp, tint, bright, sepia, gray, hueRotate, vig, grain, blurStr, blurRad, glow, pixelateSize, lutJson
+            """{"exposure":%.3f,"contrast":%.3f,"saturation":%.3f,"temperature":%.3f,"tint":%.3f,"brightness":%.3f,"sepia":%.3f,"grayscale":%.3f,"hueRotate":%.3f,"vignette":%.3f,"grainIntensity":%.3f,"grainSize":%.3f,"blurStrength":%.3f,"blurRadius":%.3f,"glowStrength":%.3f,"pixelateSize":%.3f,"rgbSplitX":%.3f,"rgbSplitY":%.3f,"chromaticAmount":%.3f,"chromaticAngleDegrees":%.3f,"chromaticEdgeFeather":%.3f,"glitchIntensity":%.3f,"glitchTime":%.3f,"glitchSliceCount":%.3f,"glitchColorShift":%.3f%s}""",
+            exp, con, sat, temp, tint, bright, sepia, gray, hueRotate, vig, grain, grainSize, blurStr, blurRad, glow, pixelateSize, rgbSplitX, rgbSplitY, chromaticAmount, chromaticAngle, chromaticFeather, glitchIntensity, glitchTime, glitchSlices, glitchColorShift, lutJson
         )
     }
 

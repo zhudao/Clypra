@@ -17,7 +17,13 @@ struct EditorView: View {
                 VStack(spacing: 0) {
                     // 1. Flagship Studio Top Bar (official ClypraIcons)
                     HStack(spacing: 5) {
-                        Button { store.closeEditor() } label: {
+                        Button {
+                            guard !store.isRecordingVoiceOver && store.exportStage != .running else {
+                                store.showToast(store.isRecordingVoiceOver ? "Stop recording before closing" : "Wait for export to finish")
+                                return
+                            }
+                            store.closeEditor()
+                        } label: {
                             ClypraIcon(name: .close, size: 15)
                                 .foregroundColor(p.textPrimary)
                                 .frame(width: 32, height: 32)
@@ -51,7 +57,8 @@ struct EditorView: View {
                             let pct = ProxyManager.shared.activeProgress.values.first
                             let lbl: String = {
                                 if let pct, store.proxyEditingEnabled { return "PRX \(pct)%" }
-                                if store.proxyEditingEnabled { return "PROXY" }
+                                if store.proxyEditingEnabled && ProxyManager.shared.isProxyActiveForProject(proj) { return "PROXY" }
+                                if store.proxyEditingEnabled { return "PRX ON" }
                                 return "ORIG"
                             }()
                             Text(lbl)
@@ -89,6 +96,7 @@ struct EditorView: View {
                         .accessibilityLabel("Import media")
 
                         Button {
+                            store.isPlaying = false
                             store.exportStage = .idle
                             store.isExportPresented = true
                         } label: {
@@ -110,6 +118,7 @@ struct EditorView: View {
                     .padding(.horizontal, 8)
                     .frame(height: 50)
                     .background(p.bgCanvas)
+                    .zIndex(1)
 
                     // 2. Preview Canvas (adaptive split inspector on iPad / regular width)
                     if !store.isFullscreen && hSizeClass == .regular {
@@ -119,6 +128,7 @@ struct EditorView: View {
                                 PreviewCanvasView(store: store, project: proj)
                             }
                             .frame(maxWidth: .infinity, maxHeight: 340)
+                            .clipped()
                             VStack(alignment: .leading, spacing: ClypraSpacing.sm) {
                                 let sel = store.selectedClip
                                 Text(sel?.name ?? proj.name).font(ClypraFont.sans(15, weight: .bold)).foregroundColor(p.textPrimary).lineLimit(1)
@@ -133,6 +143,9 @@ struct EditorView: View {
                             .frame(width: 260, height: 340)
                             .background(p.surfaceCard)
                         }
+                        .frame(height: 340)
+                        .background(p.bgPreview)
+                        .clipped()
                     } else {
                         ZStack {
                             p.bgPreview
@@ -232,6 +245,7 @@ struct EditorView: View {
                 }
 
             }
+            .background(p.bgCanvas.ignoresSafeArea())
             .offset(x: edgeSwipeOffset)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 12, coordinateSpace: .global)
@@ -239,6 +253,7 @@ struct EditorView: View {
                         guard store.activeSheet == nil,
                               !store.isExportPresented,
                               store.exportStage == .idle,
+                              !store.isRecordingVoiceOver,
                               !store.isFullscreen else {
                             return
                         }

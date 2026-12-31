@@ -23,8 +23,9 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowCircleDown
+import androidx.compose.material.icons.outlined.ArrowCircleUp
 import androidx.compose.material.icons.outlined.Block
-import androidx.compose.material.icons.outlined.PlayCircleOutline
 import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -87,7 +88,7 @@ fun AnimationModalSheet(store: PrototypeStore) {
     var animClock by remember { mutableDoubleStateOf(0.0) }
 
     LaunchedEffect(Unit) {
-        ClipAnimationCatalog.refreshAllIfNeeded(store.scenario.isOnline)
+        ClipAnimationCatalog.refreshAllIfNeeded(store.effectiveIsOnline)
     }
     LaunchedEffect(Unit) {
         val start = System.nanoTime()
@@ -330,7 +331,11 @@ fun AnimationModalSheet(store: PrototypeStore) {
                                 verticalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                                 Icon(
-                                    if (phase == "loop") Icons.Outlined.Repeat else Icons.Outlined.PlayCircleOutline,
+                                    when (phase) {
+                                        "in" -> Icons.Outlined.ArrowCircleDown
+                                        "out" -> Icons.Outlined.ArrowCircleUp
+                                        else -> Icons.Outlined.Repeat
+                                    },
                                     contentDescription = null,
                                     tint = if (active) palette.accentPrimary else palette.textPrimary,
                                     modifier = Modifier.size(18.dp)

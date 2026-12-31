@@ -1,4 +1,6 @@
 import SwiftUI
+import CryptoKit
+import Network
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -99,6 +101,23 @@ final class PrototypeStore: ObservableObject {
     @Published var rippleEditEnabled: Bool = false
     @Published var showClipActions: Bool = false
     @Published var pixelsPerSecond: CGFloat = 72
+    @Published var isDeviceOnline: Bool = true
+    var effectiveIsOnline: Bool { scenario.isOnline && isDeviceOnline }
+    private let pathMonitor = NWPathMonitor()
+    private var pathMonitorStarted = false
+
+    func startNetworkMonitoring() {
+        guard !pathMonitorStarted else { return }
+        pathMonitorStarted = true
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let online = path.status == .satisfied
+            Task { @MainActor in
+                self?.isDeviceOnline = online
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "com.clypra.network-monitor"))
+    }
+
     @Published var activeSheet: EditorSheet? = nil
     @Published var activeCatalogKind: CatalogKind = .sticker
     @Published var catalogRevision: Int = 0
@@ -240,6 +259,7 @@ final class PrototypeStore: ObservableObject {
         let (w, h): (Int, Int) = {
             switch aspectRatio {
             case "16:9": return (1920, 1080)
+            case "4:5": return (1080, 1350)
             case "1:1": return (1080, 1080)
             case "21:9": return (2520, 1080)
             default: return (1080, 1920)
@@ -281,7 +301,7 @@ final class PrototypeStore: ObservableObject {
         showDebugMenu = false
 
         let primaryVisual = valid.first(where: { $0.kind != .audio }) ?? valid[0]
-        let supportedAspects: Set<String> = ["16:9", "9:16", "1:1", "21:9"]
+        let supportedAspects: Set<String> = ["16:9", "9:16", "4:5", "1:1", "21:9"]
         let aspect = supportedAspects.contains(primaryVisual.aspectLabel) ? primaryVisual.aspectLabel : defaultAspect
         let projectName = RealMediaImporter.suggestProjectName(primaryVisual.name, kind: primaryVisual.kind)
 
@@ -1144,7 +1164,11 @@ final class PrototypeStore: ObservableObject {
     }
 
     func cycleSelectedSpeed() {
-        guard let clip = selectedClip else { return }
+        guard let proj = activeProject, let clip = selectedClip else { return }
+        guard !TimelineRules.isTrackLocked(clip.trackId, tracks: proj.tracks) else {
+            showToast("Track is locked")
+            return
+        }
         let next: Float = clip.speed == 1.0 ? 1.5 : (clip.speed == 1.5 ? 2.0 : (clip.speed == 2.0 ? 0.5 : 1.0))
         executeCommand("Speed \(next)x") { tracks, clips in
             (tracks, clips.map { c in var copy = c; if c.id == clip.id { copy.speed = next }; return copy })
@@ -1153,7 +1177,11 @@ final class PrototypeStore: ObservableObject {
     }
 
     func toggleSelectedMute() {
-        guard let clip = selectedClip else { return }
+        guard let proj = activeProject, let clip = selectedClip else { return }
+        guard !TimelineRules.isTrackLocked(clip.trackId, tracks: proj.tracks) else {
+            showToast("Track is locked")
+            return
+        }
         let nextVol: Float = clip.volume > 0 ? 0 : 1
         executeCommand(nextVol == 0 ? "Mute Clip" : "Unmute Clip") { tracks, clips in
             (tracks, clips.map { c in var copy = c; if c.id == clip.id { copy.volume = nextVol }; return copy })
@@ -1181,7 +1209,11 @@ final class PrototypeStore: ObservableObject {
     }
 
     func toggleKeyframeAtPlayhead() {
-        guard let clip = selectedClip else { return }
+        guard let proj = activeProject, let clip = selectedClip else { return }
+        guard !TimelineRules.isTrackLocked(clip.trackId, tracks: proj.tracks) else {
+            showToast("Track is locked")
+            return
+        }
         let offset = max(0, min(clip.durationSec, playheadSec - clip.startTimeSec))
         let existing = clip.keyframes.first { abs($0.timeOffsetSec - offset) < 0.15 }
         executeCommand(existing != nil ? "Remove Keyframe" : "Add Keyframe") { tracks, clips in
@@ -1235,7 +1267,8 @@ final class PrototypeStore: ObservableObject {
             id: "proj-\(UUID().uuidString.prefix(8).lowercased())", name: "\(project.name) (Copy)", aspectRatio: project.aspectRatio,
             width: project.width, height: project.height, fps: project.fps,
             tracks: copy.tracks, clips: copy.clips, updatedAtLabel: "Just now",
-            updatedAtEpochMs: ProjectTimestampFormatter.nowEpochMs(), hasCrashDraft: false
+            updatedAtEpochMs: ProjectTimestampFormatter.nowEpochMs(), hasCrashDraft: false,
+            mediaAssets: copy.mediaAssets
         )
         projects.insert(dup, at: 0)
         ClypraEngineHost.devLog(category: "project", msg: "project_duplicated", fieldsJson: "{\"id\":\"\(dup.id)\"}")
@@ -1251,14 +1284,19 @@ final class PrototypeStore: ObservableObject {
         thumbnailVersion &+= 1
         deleteProjectConfirmTarget = nil
         ProjectPersistence.save(PersistedAppState(
-            version: 1,
+            version: 3,
             darkTheme: darkTheme,
             defaultAspect: defaultAspect,
             defaultFps: defaultFps,
             previewQuality: previewQuality,
             proxyEditingEnabled: proxyEditingEnabled,
             autoSaveEnabled: autoSaveEnabled,
-            projects: projects
+            projects: projects,
+            magneticSnapEnabled: scenario.magneticSnapEnabled,
+            hapticsEnabled: scenario.hapticsEnabled,
+            reduceMotion: scenario.reduceMotion,
+            isOnline: scenario.isOnline,
+            themeTransitionStyle: themeTransitionStyle.rawValue
         ))
         ClypraEngineHost.devLog(category: "project", msg: "project_deleted", fieldsJson: "{\"id\":\"\(project.id)\",\"remaining\":\(projects.count)}")
         showToast("Deleted \"\(project.name)\"")
@@ -1314,7 +1352,11 @@ final class PrototypeStore: ObservableObject {
     ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if let cid = editingClipId, activeProject?.clips.contains(where: { $0.id == cid }) == true {
+        if let cid = editingClipId, let existing = activeProject?.clips.first(where: { $0.id == cid }), let proj = activeProject {
+            guard !TimelineRules.isTrackLocked(existing.trackId, tracks: proj.tracks) else {
+                showToast("Track is locked")
+                return
+            }
             executeCommand("Edit Text") { tracks, clips in
                 let updated = clips.map { c -> Clip in
                     guard c.id == cid else { return c }
@@ -1468,9 +1510,17 @@ final class PrototypeStore: ObservableObject {
         revisionId: String? = nil,
         contentHash: String? = nil
     ) {
+        guard let proj = activeProject else { return }
+        if !applyStyleToAll, let cid = clipId, let target = proj.clips.first(where: { $0.id == cid }) {
+            guard !TimelineRules.isTrackLocked(target.trackId, tracks: proj.tracks) else {
+                showToast("Track is locked")
+                return
+            }
+        }
+        let lockedIds = Set(proj.tracks.filter { $0.locked }.map(\.id))
         executeCommand(applyStyleToAll ? "Style All Captions" : "Edit Caption") { tracks, clips in
             let updated = clips.map { c -> Clip in
-                guard c.kind == .caption else { return c }
+                guard c.kind == .caption, !lockedIds.contains(c.trackId) else { return c }
                 var copy = c
                 if c.id == clipId, let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
                     copy.textContent = t
@@ -1491,7 +1541,11 @@ final class PrototypeStore: ObservableObject {
     }
 
     func splitCaptionCue(clipId: String) {
-        guard let target = activeProject?.clips.first(where: { $0.id == clipId && $0.kind == .caption }) else { return }
+        guard let proj = activeProject, let target = proj.clips.first(where: { $0.id == clipId && $0.kind == .caption }) else { return }
+        guard !TimelineRules.isTrackLocked(target.trackId, tracks: proj.tracks) else {
+            showToast("Track is locked")
+            return
+        }
         let words = target.textContent.split(separator: " ").map(String.init)
         let midWord = max(1, words.count / 2)
         let halfDur = max(0.4, target.durationSec * 0.5)
@@ -1521,11 +1575,17 @@ final class PrototypeStore: ObservableObject {
     }
 
     func mergeCaptionWithNext(clipId: String) {
-        guard let clips = activeProject?.clips else { return }
+        guard let proj = activeProject else { return }
+        let clips = proj.clips
         let sorted = clips.filter { $0.kind == .caption }.sorted { $0.startTimeSec < $1.startTimeSec }
         guard let idx = sorted.firstIndex(where: { $0.id == clipId }), idx + 1 < sorted.count else { return }
         let cur = sorted[idx]
         let nxt = sorted[idx + 1]
+        guard !TimelineRules.isTrackLocked(cur.trackId, tracks: proj.tracks) &&
+              !TimelineRules.isTrackLocked(nxt.trackId, tracks: proj.tracks) else {
+            showToast("Track is locked")
+            return
+        }
         let mergedText = "\(cur.textContent) \(nxt.textContent)".trimmingCharacters(in: .whitespacesAndNewlines)
         let mergedEnd = max(cur.startTimeSec + cur.durationSec, nxt.startTimeSec + nxt.durationSec)
         executeCommand("Merge Captions") { tracks, all in
@@ -1547,9 +1607,11 @@ final class PrototypeStore: ObservableObject {
     }
 
     func shiftAllCaptions(deltaSec: Double) {
+        guard let proj = activeProject else { return }
+        let lockedIds = Set(proj.tracks.filter { $0.locked }.map(\.id))
         executeCommand("Shift Captions") { tracks, clips in
             let updated = clips.map { c -> Clip in
-                guard c.kind == .caption else { return c }
+                guard c.kind == .caption, !lockedIds.contains(c.trackId) else { return c }
                 var copy = c
                 copy.startTimeSec = max(0.0, c.startTimeSec + deltaSec)
                 return copy
@@ -1560,6 +1622,12 @@ final class PrototypeStore: ObservableObject {
     }
 
     func deleteCaptionCue(clipId: String) {
+        guard let proj = activeProject else { return }
+        if let target = proj.clips.first(where: { $0.id == clipId }),
+           TimelineRules.isTrackLocked(target.trackId, tracks: proj.tracks) {
+            showToast("Track is locked")
+            return
+        }
         executeCommand("Delete Caption") { tracks, clips in
             if selectedClipId == clipId { selectedClipId = nil }
             return (tracks, clips.filter { $0.id != clipId })
@@ -1568,11 +1636,11 @@ final class PrototypeStore: ObservableObject {
     }
 
     func fetchCatalog(_ kind: CatalogKind, includeBuiltIn: Bool = true) -> CatalogFetchResult {
-        catalogRepo.fetch(kind, isOnline: scenario.isOnline, includeBuiltIn: includeBuiltIn)
+        catalogRepo.fetch(kind, isOnline: effectiveIsOnline, includeBuiltIn: includeBuiltIn)
     }
 
     func refreshCatalog(_ kind: CatalogKind, force: Bool = false) async {
-        guard scenario.isOnline, RemoteCatalogClient.supportsLiveApi(kind: kind) else { return }
+        guard effectiveIsOnline, RemoteCatalogClient.supportsLiveApi(kind: kind) else { return }
         if !force && catalogRepo.hasAttemptedRemote(kind) { return }
         isFetchingCatalog = true
         catalogFetchingKind = kind
@@ -1614,7 +1682,23 @@ final class PrototypeStore: ObservableObject {
             }
             showToast("Applied effect: \(item.title)")
         case .bodyEffect:
-            showToast("\(item.title) requires an on-device subject matte (coming soon on mobile)")
+            guard let target = selectedClip ?? activeProject?.clips.first(where: { $0.kind == .video || $0.kind == .image }) else {
+                showToast("Add a video or image clip first")
+                return
+            }
+            let clearing = target.bodyEffectKind == item.title
+            executeCommand("Body FX \(item.title)") { tracks, clips in
+                (tracks, clips.map { c in
+                    var copy = c
+                    if c.id == target.id {
+                        copy.bodyEffectKind = clearing ? nil : item.title
+                        copy.catalogRevisionId = item.revisionId
+                        copy.catalogContentHash = item.contentHash
+                    }
+                    return copy
+                })
+            }
+            showToast(clearing ? "Removed body effect: \(item.title)" : "Applied \(item.title) (on-device matte)")
         case .transition:
             guard let target = selectedClip ?? activeProject?.clips.first(where: { $0.kind == .video }) else {
                 showToast("Add a video clip first")
@@ -1635,23 +1719,41 @@ final class PrototypeStore: ObservableObject {
         case .sticker:
             if let urlStr = item.thumbnailUrl, urlStr.hasPrefix("https://"), let url = URL(string: urlStr) {
                 let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-                let dir = docs.appendingPathComponent("stickers_cache", isDirectory: true)
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                // Store applied stickers under Documents/media/stickers/ (never regenerable stickers_cache)
+                // so Clear Cache and 32 MB LRU eviction cannot delete project-referenced stickers offline.
+                let mediaStickersDir = docs.appendingPathComponent("media/stickers", isDirectory: true)
+                try? FileManager.default.createDirectory(at: mediaStickersDir, withIntermediateDirectories: true)
+                let legacyCacheDir = docs.appendingPathComponent("stickers_cache", isDirectory: true)
                 let safeId = item.id.replacingOccurrences(of: "[^a-zA-Z0-9_-]+", with: "_", options: .regularExpression)
-                let dst = dir.appendingPathComponent("\(safeId).png")
+                let idHash = SHA256.hash(data: Data(item.id.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+                let dst = mediaStickersDir.appendingPathComponent("\(idHash).png")
+                let legacyDst = legacyCacheDir.appendingPathComponent("\(safeId).png")
+                if !FileManager.default.fileExists(atPath: dst.path),
+                   FileManager.default.fileExists(atPath: legacyDst.path) {
+                    try? FileManager.default.copyItem(at: legacyDst, to: dst)
+                }
                 if FileManager.default.fileExists(atPath: dst.path) {
                     importMediaAssets([MediaAsset(id: dst.path, name: item.title, kind: .image, durationSec: 3.0, aspectLabel: "Sticker", colorSeedHex: item.colorSeedHex)], asOverlay: true)
                     showToast("Added sticker: \(item.title)")
+                } else if !effectiveIsOnline {
+                    showToast("Connect online to download sticker assets")
                 } else {
                     showToast("Downloading \(item.title)…")
                     let title = item.title
                     let seed = item.colorSeedHex
+                    let targetProjectId = activeProjectId
+                    var req = URLRequest(url: url, timeoutInterval: 15.0)
+                    req.setValue("clypra-mobile-v1", forHTTPHeaderField: "X-Clypra-Client")
                     Task {
-                        if let (data, resp) = try? await URLSession.shared.data(from: url),
-                           (resp as? HTTPURLResponse)?.statusCode == 200,
-                           data.count > 64 {
+                        if let (data, resp) = try? await URLSession.shared.data(for: req),
+                           let http = resp as? HTTPURLResponse,
+                           (200...299).contains(http.statusCode),
+                           data.count > 64,
+                           data.count <= 16 * 1024 * 1024,
+                           UIImage(data: data) != nil {
                             try? data.write(to: dst, options: .atomic)
                             await MainActor.run {
+                                guard self.activeProjectId == targetProjectId else { return }
                                 self.importMediaAssets([MediaAsset(id: dst.path, name: title, kind: .image, durationSec: 3.0, aspectLabel: "Sticker", colorSeedHex: seed)], asOverlay: true)
                                 self.showToast("Added sticker: \(title)")
                             }
@@ -1699,7 +1801,11 @@ final class PrototypeStore: ObservableObject {
         fitMode: String? = nil,
         label: String = "Transform Clip"
     ) {
-        guard let target = selectedClip else { return }
+        guard let proj = activeProject, let target = selectedClip else { return }
+        guard !TimelineRules.isTrackLocked(target.trackId, tracks: proj.tracks) else {
+            showToast("Track is locked")
+            return
+        }
         executeCommand(label) { tracks, clips in
             let updated = clips.map { c -> Clip in
                 guard c.id == target.id else { return c }
@@ -1788,7 +1894,11 @@ final class PrototypeStore: ObservableObject {
         loopSpeed: Float? = nil,
         recordHistory: Bool = true
     ) {
-        guard let target = selectedClip else { return }
+        guard let proj = activeProject, let target = selectedClip else { return }
+        guard !TimelineRules.isTrackLocked(target.trackId, tracks: proj.tracks) else {
+            showToast("Track is locked")
+            return
+        }
         let applyBlock: ([Track], [Clip]) -> ([Track], [Clip]) = { tracks, clips in
             let updated = clips.map { c -> Clip in
                 guard c.id == target.id else { return c }
@@ -1829,7 +1939,11 @@ final class PrototypeStore: ObservableObject {
         pan: Float? = nil,
         recordHistory: Bool = true
     ) {
-        guard let target = selectedClip, target.kind == .audio || target.kind == .video else { return }
+        guard let proj = activeProject, let target = selectedClip, target.kind == .audio || target.kind == .video else { return }
+        guard !TimelineRules.isTrackLocked(target.trackId, tracks: proj.tracks) else {
+            showToast("Track is locked")
+            return
+        }
         let applyBlock: ([Track], [Clip]) -> ([Track], [Clip]) = { tracks, clips in
             let updated = clips.map { c -> Clip in
                 guard c.id == target.id else { return c }
@@ -1986,8 +2100,13 @@ final class PrototypeStore: ObservableObject {
         effectKind: String? = nil,
         recordHistory: Bool = true
     ) {
-        let target = selectedClip ?? activeProject?.clips.first(where: { $0.kind == .video || $0.kind == .image })
+        guard let proj = activeProject else { return }
+        let target = selectedClip ?? proj.clips.first(where: { $0.kind == .video || $0.kind == .image })
         guard let target else { return }
+        guard !TimelineRules.isTrackLocked(target.trackId, tracks: proj.tracks) else {
+            showToast("Track is locked")
+            return
+        }
         if recordHistory {
             executeCommand("Adjust Color/Effects") { tracks, clips in
                 let updated = clips.map { c -> Clip in
@@ -2040,11 +2159,12 @@ final class PrototypeStore: ObservableObject {
     /// using its stored `fitMode`.
     func cycleProjectAspectRatio() {
         guard let current = activeProject else { return }
-        let order = ["9:16", "16:9", "1:1", "21:9"]
+        let order = ["9:16", "4:5", "16:9", "1:1", "21:9"]
         let idx = order.firstIndex(of: current.aspectRatio) ?? 0
         let nextRatio = order[(idx + 1) % order.count]
         let dims: (Int, Int) = switch nextRatio {
         case "16:9": (1920, 1080)
+        case "4:5": (1080, 1350)
         case "1:1": (1080, 1080)
         case "21:9": (2520, 1080)
         default: (1080, 1920)
