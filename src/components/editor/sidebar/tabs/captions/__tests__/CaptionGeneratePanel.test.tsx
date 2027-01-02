@@ -1,6 +1,6 @@
 import React from "react";
 import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 vi.mock("@/i18n", () => ({
   useI18n: () => ({
@@ -10,18 +10,17 @@ vi.mock("@/i18n", () => ({
 }));
 
 import { CaptionGeneratePanel } from "../CaptionGeneratePanel";
+import { useCaptionGenerationStore } from "@/store/captionGenerationStore";
 
 const baseProps = {
+  mode: "standard" as const,
   selectedModel: "tiny" as const,
   captionLanguage: "auto",
   isModelDownloaded: true,
-  modelProgressBytes: 0,
-  modelTotalBytes: 0,
   hasSelectedTemplate: true,
   hasSelectedMediaClips: true,
   pacingPreset: "standard" as const,
   onGenerate: vi.fn(),
-  onDownloadModel: vi.fn(),
   onPacingChange: vi.fn(),
   onOpenSettings: vi.fn(),
 };
@@ -29,7 +28,7 @@ const baseProps = {
 describe("CaptionGeneratePanel disabled reason feedback", () => {
   it("explains when no caption style/template is selected and disables with dimmed style", () => {
     render(<CaptionGeneratePanel {...baseProps} hasSelectedTemplate={false} />);
-    const btn = screen.getByRole("button", { name: "Generate captions" });
+    const btn = screen.getByRole("button", { name: "captions.generate.captionAction" });
     expect(btn).toBeDisabled();
     expect(btn).toHaveAttribute("title", "captions.generate.reasonSelectStyle");
     expect(btn.className).toContain("disabled:opacity-50");
@@ -38,7 +37,7 @@ describe("CaptionGeneratePanel disabled reason feedback", () => {
 
   it("explains when the Whisper model is not downloaded", () => {
     render(<CaptionGeneratePanel {...baseProps} isModelDownloaded={false} />);
-    const btn = screen.getByRole("button", { name: "Generate captions" });
+    const btn = screen.getByRole("button", { name: "captions.generate.captionAction" });
     expect(btn).toBeDisabled();
     expect(btn).toHaveAttribute(
       "title",
@@ -48,8 +47,18 @@ describe("CaptionGeneratePanel disabled reason feedback", () => {
 
   it("enables Generate captions with no disabled reason when all prerequisites are met", () => {
     render(<CaptionGeneratePanel {...baseProps} />);
-    const btn = screen.getByRole("button", { name: "Generate captions" });
+    const btn = screen.getByRole("button", { name: "captions.generate.captionAction" });
     expect(btn).not.toBeDisabled();
     expect(btn).not.toHaveAttribute("title");
+  });
+
+  it("places cancel beside the loading action even before a job ID exists", async () => {
+    useCaptionGenerationStore.getState().beginGeneration("Working");
+    render(<CaptionGeneratePanel {...baseProps} />);
+    const cancel = screen.getByRole("button", { name: "common.actions.cancel" });
+    expect(cancel.parentElement).toContainElement(screen.getByRole("button", { name: /Working/ }));
+    fireEvent.click(cancel);
+    await waitFor(() => expect(useCaptionGenerationStore.getState().status).toBe("cancelling"));
+    useCaptionGenerationStore.getState().finishGeneration();
   });
 });

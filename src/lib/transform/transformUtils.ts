@@ -7,7 +7,11 @@
  */
 
 import { isClipActiveAtTime } from "@/lib/timeline/timelineClip";
-import { resolveConform, resolveTextTemplateArtifact } from "@clypra-studio/engine";
+import {
+  resolveConform,
+  resolveTextTemplateArtifact,
+} from "@clypra-studio/engine";
+import { resolveCaptionAppearance } from "@/features/subtitles/resolveCaptionAppearance";
 import {
   calculateTextClipAuthoredSize,
   resolveTextClipContentTransform,
@@ -29,6 +33,7 @@ import {
 import {
   type ProgramPreviewPresenter,
 } from "@/components/editor/preview/programPreviewPresenterState";
+import { getTextVisualSnapshot } from "@/core/render/textVisualSnapshotRegistry";
 
 export { isClipActiveAtTime };
 
@@ -205,8 +210,39 @@ export interface CanvasVisualBounds {
   source?:
     | "browser-tight"
     | "native-tight"
+    | "kinetic-caption"
     | "authored-fallback"
     | "layout-box";
+}
+
+/**
+ * A kinetic caption's rendered beats can move away from the flat cue layout.
+ * Use the retained beat union as its live selection and hit-test proxy so the
+ * user's pointer follows the pixels currently on the preview.
+ */
+function resolveKineticCaptionVisualBounds(
+  clip: Clip,
+  presenter: ProgramPreviewPresenter | null = null,
+): CanvasVisualBounds | undefined {
+  if (clip.kind !== "text" || (clip as TextClip).textRole !== "caption" ||
+      !(clip as TextClip).captionGroupId) return undefined;
+  const nativeSnapshot = getActiveSessionOrNull()?.nativeRasterBridge?.getTextVisualSnapshot(clip.id);
+  const browserSnapshot = getTextVisualSnapshot(clip.id);
+  const snapshot = presenter === "native-surface"
+    ? nativeSnapshot
+    : presenter === "dom-canvas"
+      ? browserSnapshot
+      : nativeSnapshot ?? browserSnapshot;
+  if (!snapshot || snapshot.displayWidth <= 0 || snapshot.displayHeight <= 0) return undefined;
+  return {
+    x: snapshot.x,
+    y: snapshot.y,
+    width: snapshot.displayWidth,
+    height: snapshot.displayHeight,
+    pivotX: snapshot.pivotX,
+    pivotY: snapshot.pivotY,
+    source: "kinetic-caption",
+  };
 }
 
 /**
@@ -313,6 +349,42 @@ export function resolveClipVisualBounds(
     return { x, y, width, height };
   }
 
+  const kineticCaptionBounds = resolveKineticCaptionVisualBounds(clip, presenter);
+  if (kineticCaptionBounds) return kineticCaptionBounds;
+
+  // Generated captions may retain a legacy templateId for their visual preset.
+  // That identifier must not make the selection box use template-artboard
+  // dimensions. Fit untouched captions to measured text content; after a user
+  // transform adds authored base dimensions, keep those dimensions stable.
+  if (
+    clip.kind === "text" &&
+    (clip as TextClip).textRole === "caption" &&
+    canvasWidth &&
+    canvasHeight &&
+    (clip as TextClip).baseWidth == null &&
+    (clip as TextClip).baseHeight == null &&
+    !clip.visualKeyframes?.x?.length &&
+    !clip.visualKeyframes?.y?.length &&
+    !clip.visualKeyframes?.width?.length &&
+    !clip.visualKeyframes?.height?.length
+  ) {
+    const resolved = resolveTextClipContentTransform(
+      clip as TextClip,
+      canvasWidth,
+      canvasHeight,
+      "caption-selection-bounds",
+    );
+    return {
+      x: resolved.x,
+      y: resolved.y,
+      width: resolved.width,
+      height: resolved.height,
+      pivotX: resolved.x + resolved.width / 2,
+      pivotY: resolved.y + resolved.height / 2,
+      source: "authored-fallback",
+    };
+  }
+
   if (
     canvasWidth &&
     canvasHeight &&
@@ -356,7 +428,8 @@ export function resolveClipVisualBounds(
   }
 
   if (
-    (clip.kind === "text-template" || clip.templateSnapshot) &&
+    (clip.kind === "text-template" ||
+      (clip.templateSnapshot && (clip as TextClip).textRole !== "caption")) &&
     canvasWidth &&
     canvasHeight
   ) {
@@ -468,7 +541,11 @@ export function resolveClipHitTestBounds(
   canvasWidth?: number,
   canvasHeight?: number,
   currentTime?: number,
+  presenter: ProgramPreviewPresenter | null = null,
 ): CanvasVisualBounds {
+  const kineticCaptionBounds = resolveKineticCaptionVisualBounds(clip, presenter);
+  if (kineticCaptionBounds) return kineticCaptionBounds;
+
   if (
     clip.kind === "text" &&
     canvasWidth &&
@@ -556,6 +633,7 @@ export function getHitTestCandidateDiagnostics(
   canvasY: number,
   canvasWidth?: number,
   canvasHeight?: number,
+  presenter: ProgramPreviewPresenter | null = null,
 ): HitTestCandidateDiagnostic[] {
   const interactiveTrackIds = new Set(
     tracks
@@ -587,6 +665,7 @@ export function getHitTestCandidateDiagnostics(
         canvasWidth,
         canvasHeight,
         currentTime,
+        presenter,
       );
       const bounds = {
         x: visual.x,
@@ -640,6 +719,7 @@ export function getHitTestCandidates(
   canvasY: number,
   canvasWidth?: number,
   canvasHeight?: number,
+  presenter: ProgramPreviewPresenter | null = null,
 ): Clip[] {
   return getHitTestCandidateDiagnostics(
     clips,
@@ -649,6 +729,7 @@ export function getHitTestCandidates(
     canvasY,
     canvasWidth,
     canvasHeight,
+    presenter,
   )
     .filter(({ hit }) => hit)
     .map(({ clip }) => clip);
@@ -800,6 +881,19 @@ export function assembleTextCommitTransform(
   newTransform.baseWidth = committedWidth;
   newTransform.baseHeight = committedHeight;
   newTransform.scale = nextScale;
+
+  if (selectedTextClip.textRole === "caption") {
+    const previousCaptionPreset = resolveCaptionAppearance(
+      selectedTextClip,
+      selectedTextClip.color || "#ffffff",
+      selectedTextClip.fontSize ?? 48,
+    );
+    oldTransform.captionPreset = selectedTextClip.captionPreset;
+    newTransform.captionPreset = {
+      ...previousCaptionPreset,
+      fontSize: newTransform.fontSize ?? previousCaptionPreset.fontSize,
+    };
+  }
 
   // Keep the clip centered on the drag center point.
   const centerX =

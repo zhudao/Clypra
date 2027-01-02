@@ -105,6 +105,9 @@ export const TextTemplateOverlay: React.FC<TextTemplateOverlayProps> = ({
               if (nextCust.layerFontFamilies) {
                 for (const [nodeId, font] of Object.entries(nextCust.layerFontFamilies)) {
                   nextControlValues[`font-${nodeId}`] = font;
+                  if (nodeId === firstNodeId) {
+                    nextControlValues.fontFamily = font;
+                  }
                   for (const ctrl of artifactControls) {
                     const targetNodeId = ctrl?.target?.nodeId ?? ctrl?.targetNodeId;
                     const targetProp = ctrl?.target?.propertyPath ?? ctrl?.targetProperty;

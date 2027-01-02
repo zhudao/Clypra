@@ -40,6 +40,8 @@ import {
 } from "@/components/editor/preview/programPreviewPresenterState";
 import { forceRepaintNativeProgramPreview } from "@/core/preview/previewRepaintCoordinator";
 import { dlog } from "@/lib/devLog";
+import { getActiveSessionOrNull } from "@/core/runtime/ProjectSession";
+import { getTextVisualSnapshot, subscribeToTextVisualSnapshot } from "@/core/render/textVisualSnapshotRegistry";
 
 const MIN_TEXT_CLIP_WIDTH = 24;
 const MIN_TEXT_CLIP_HEIGHT = 10;
@@ -150,7 +152,8 @@ const resolveClipGeometry = (
     y: visual.y ?? clip.y,
     width: Math.max(1, visual.width || clip.width),
     height: Math.max(1, visual.height || clip.height),
-    rotation: clip.rotation ?? 0,
+    // The kinetic snapshot is an axis-aligned union of already rotated beats.
+    rotation: visual.source === "kinetic-caption" ? 0 : (clip.rotation ?? 0),
   };
 };
 
@@ -191,6 +194,21 @@ export const NativeInteractionOverlay: React.FC<
   const clip = useTimelineStore((state) =>
     state.clips.find((candidate) => candidate.id === selectedClipId),
   );
+  const kineticProxyId = clip?.kind === "text" && (clip as TextClip).captionGroupId ? clip.id : undefined;
+  const subscribeToKineticBounds = useCallback((listener: () => void) => {
+    if (!kineticProxyId) return () => {};
+    if (activePresenter === "native-surface") {
+      return getActiveSessionOrNull()?.nativeRasterBridge?.subscribeToTextVisualSnapshot(kineticProxyId, listener) ?? (() => {});
+    }
+    return subscribeToTextVisualSnapshot(kineticProxyId, listener);
+  }, [activePresenter, kineticProxyId]);
+  const readKineticBounds = useCallback(() => {
+    if (!kineticProxyId) return undefined;
+    return activePresenter === "native-surface"
+      ? getActiveSessionOrNull()?.nativeRasterBridge?.getTextVisualSnapshot(kineticProxyId)
+      : getTextVisualSnapshot(kineticProxyId);
+  }, [activePresenter, kineticProxyId]);
+  const kineticBounds = useSyncExternalStore(subscribeToKineticBounds, readKineticBounds, readKineticBounds);
   const activeClips = useTimelineStore(
     useShallow((state) =>
       state.clips.filter((candidate) =>
@@ -215,6 +233,7 @@ export const NativeInteractionOverlay: React.FC<
   } | null>(null);
   const pendingPressRef = useRef<{
     pointerId: number;
+    handle: TransformHandle;
     clip: Clip;
     geometry: ResolvedClipGeometry;
     start: { x: number; y: number };
@@ -255,7 +274,7 @@ export const NativeInteractionOverlay: React.FC<
       currentTime,
       activePresenter,
     );
-  }, [activePresenter, canvasHeight, canvasWidth, clip, currentTime, tracks]);
+  }, [activePresenter, canvasHeight, canvasWidth, clip, currentTime, tracks, kineticBounds]);
 
   const layoutSyncRef = useRef({
     geometry,
@@ -462,6 +481,29 @@ export const NativeInteractionOverlay: React.FC<
     [controller, disabled, previewInteractionCoordinator, toCanvasPoint, visible],
   );
 
+  const queueBegin = useCallback(
+    (
+      event: React.PointerEvent,
+      handle: TransformHandle,
+      targetClip: Clip,
+      targetGeometry: ResolvedClipGeometry,
+    ) => {
+      if (!visible || disabled) return;
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      pendingPressRef.current = {
+        pointerId: event.pointerId,
+        handle,
+        clip: targetClip,
+        geometry: targetGeometry,
+        start: toCanvasPoint(event),
+      };
+      safeSetPointerCapture(overlayRef.current, event.pointerId);
+    },
+    [disabled, toCanvasPoint, visible],
+  );
+
   const handleSurfacePointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       if (!visible || disabled) return;
@@ -480,6 +522,7 @@ export const NativeInteractionOverlay: React.FC<
         point.y,
         canvasWidth,
         canvasHeight,
+        activePresenter,
       );
 
       const target = event.target as HTMLElement | null;
@@ -489,7 +532,7 @@ export const NativeInteractionOverlay: React.FC<
 
       if (candidates.length === 0) {
         if (clickedSelectedMoveBox && clip && geometry) {
-          begin(event, "move", clip, geometry);
+          queueBegin(event, "move", clip, geometry);
           return;
         }
         clearSelection();
@@ -527,6 +570,7 @@ export const NativeInteractionOverlay: React.FC<
             );
       pendingPressRef.current = {
         pointerId: event.pointerId,
+        handle: "move",
         clip: hitClip,
         geometry: hitGeometry,
         start: point,
@@ -536,7 +580,6 @@ export const NativeInteractionOverlay: React.FC<
     [
       activeClips,
       activePresenter,
-      begin,
       canvasHeight,
       canvasWidth,
       clearSelection,
@@ -544,6 +587,7 @@ export const NativeInteractionOverlay: React.FC<
       currentTime,
       disabled,
       geometry,
+      queueBegin,
       selectClip,
       selectedClipId,
       toCanvasPoint,
@@ -567,7 +611,7 @@ export const NativeInteractionOverlay: React.FC<
             pendingPressRef.current = null;
             begin(
               event,
-              "move",
+              pending.handle,
               pending.clip,
               pending.geometry,
               pending.start,
@@ -618,6 +662,7 @@ export const NativeInteractionOverlay: React.FC<
       let nextFontSize: number | undefined;
       if (
         session.clip.kind === "text" &&
+        !(session.clip as TextClip).captionGroupId &&
         shouldScaleTextFontForHandle(session.handle)
       ) {
         const textScale = calculateTextResizeScale(
@@ -712,6 +757,7 @@ export const NativeInteractionOverlay: React.FC<
         };
         if (
           session.clip.kind === "text" &&
+          !(session.clip as TextClip).captionGroupId &&
           shouldScaleTextFontForHandle(session.handle)
         ) {
           const textClip = session.clip as TextClip;
@@ -724,7 +770,7 @@ export const NativeInteractionOverlay: React.FC<
             oldTransform,
             newTransform,
           );
-        } else {
+        } else if (!(session.clip.kind === "text" && (session.clip as TextClip).captionGroupId)) {
           assembleBaseWidthForCommit(
             oldTransform,
             newTransform,
@@ -753,6 +799,7 @@ export const NativeInteractionOverlay: React.FC<
         );
         if (
           session.clip.kind === "text" &&
+          !(session.clip as TextClip).captionGroupId &&
           shouldScaleTextFontForHandle(session.handle)
         ) {
           const committedClip = useTimelineStore
@@ -898,7 +945,7 @@ export const NativeInteractionOverlay: React.FC<
               className={`absolute pointer-events-auto z-10 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-transparent ${handle.cursorClass}`}
               style={{ left: handle.x, top: handle.y }}
               onPointerDown={(event) =>
-                begin(event, handle.name, clip, geometry ?? liveGeometry)
+                queueBegin(event, handle.name, clip, geometry ?? liveGeometry)
               }
             >
               <span

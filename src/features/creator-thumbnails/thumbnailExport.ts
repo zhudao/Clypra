@@ -13,6 +13,7 @@ import { segmentBodyMask, createCutoutCanvas } from "@/features/body-effects";
 import { toast } from "@/lib/toast";
 
 export interface RenderFrameOptions {
+  captionTracks?: import("@/types/captions").CaptionTrack[];
   timestampSeconds: number;
   project: Project;
   tracks: Track[];
@@ -43,9 +44,10 @@ export async function renderTimelineFrameAt(
     clips,
     tracks,
     mediaAssets,
-    project,
+    project, options.captionTracks ?? [],
     epoch,
     transitions,
+    undefined,
   );
 
   const canvasWidth = project.canvasWidth || 1920;

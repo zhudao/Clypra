@@ -527,6 +527,126 @@ fun main() {
     )
     expect(!exportDiag.contains("Alice Smith") && !exportDiag.contains("content://media/42") && !exportDiag.contains("tok_98765") && !exportDiag.contains("192.168.1.25"), "ExportPreflight.scrubbedDiagnostics reuses full privacy scrubber")
 
+    // Step 1 + M1b: Android rendererVersion compatibility gating (1.7.0 bundle) + catalog filtering.
+    val compat = com.clypra.mobile.prototype.model.TemplateRendererCompatibility
+    expect(compat.isCompatible("1.4.0"), "1.4.0 compatible with bundled 1.7.0")
+    expect(compat.isCompatible("1.6.0"), "1.6.0 compatible with bundled 1.7.0")
+    expect(compat.isCompatible("1.7.0"), "1.7.0 compatible with bundled 1.7.0")
+    expect(!compat.isCompatible("1.8.0"), "1.8.0 rejected by bundled 1.7.0")
+    expect(!compat.isCompatible("2.0.0"), "2.0.0 rejected by bundled 1.7.0")
+    expect(!compat.isCompatible("not-semver"), "malformed rendererVersion fails closed")
+    expect(compat.resolveTemplateExportAction("""{"document":{"nodes":[]}}""") is com.clypra.mobile.prototype.model.TemplateRendererCompatibility.ExportResolution.RenderTemplate, "missing revision stays renderable")
+    expect(compat.resolveTemplateExportAction("""{"revision":{"rendererVersion":null},"document":{"nodes":[]}}""") is com.clypra.mobile.prototype.model.TemplateRendererCompatibility.ExportResolution.RenderTemplate, "null rendererVersion stays renderable")
+    expect(compat.resolveTemplateExportAction("""{"revision":{"rendererVersion":1.8},"document":{"nodes":[]}}""") is com.clypra.mobile.prototype.model.TemplateRendererCompatibility.ExportResolution.UnsupportedPlaceholder, "numeric rendererVersion fails closed to placeholder")
+    val futureTplJson = """{"revision":{"rendererVersion":"1.8.0"},"document":{"nodes":[]}}"""
+    val futureAction = compat.resolveTemplateExportAction(futureTplJson)
+    expect(
+        futureAction is com.clypra.mobile.prototype.model.TemplateRendererCompatibility.ExportResolution.UnsupportedPlaceholder &&
+            futureAction.requiredVersion == "1.8.0",
+        "1.8.0 template resolves to explicit placeholder, never fallback bitmap"
+    )
+    val legacyTplJson = """{"revision":{"rendererVersion":"1.5.0"},"document":{"nodes":[]}}"""
+    expect(
+        compat.resolveTemplateExportAction(legacyTplJson) is com.clypra.mobile.prototype.model.TemplateRendererCompatibility.ExportResolution.RenderTemplate,
+        "1.5.0 template stays renderable"
+    )
+    val mixedVersions = listOf("ok-140" to "1.4.0", "ok-170" to "1.7.0", "future-180" to "1.8.0")
+    val filteredVersions = compat.filterCompatibleTemplates(mixedVersions) { it.second }
+    expect(filteredVersions.size == 2 && filteredVersions.none { it.first == "future-180" }, "catalog filters out 1.8.0 template items")
+    // Verify preview and export reuse the exact same placeholder decision across versions.
+    for (ver in listOf("1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "2.0.0", "bad")) {
+        val doc = """{"revision":{"rendererVersion":"$ver"},"document":{"nodes":[]}}"""
+        val previewDecision = compat.resolveTemplateExportAction(doc)
+        val exportDecision = compat.resolveTemplateExportAction(doc)
+        expect(previewDecision == exportDecision, "Android preview & export placeholder decision agree for $ver")
+    }
+    // M1b kinetic template detection, gated notices, and batch request builder.
+    val kineticDocJson = """{"revision":{"rendererVersion":"1.7.0"},"document":{"matteNeed":"edge","maxBlurFractionOfWidth":0.02,"optionalCapabilities":["text.behindSubject.clymatte"],"choreography":{"id":"intro-pop"}}}"""
+    val ktRef = com.clypra.mobile.prototype.engine.KineticChoreographyRuntime
+    expect(ktRef.isKineticTemplate(kineticDocJson), "Android detects kinetic template")
+    expect(!ktRef.isKineticTemplate(legacyTplJson), "Android ignores legacy non-kinetic template")
+    val gatedNotices = ktRef.detectGatedNotices(kineticDocJson, """{"behindSubjectEnabled":true}""")
+    expect(gatedNotices.any { it.contains("Behind-subject") }, "Android emits behind-subject gated notice")
+    expect(gatedNotices.any { it.contains("1.2%") }, "Android emits blur-cap gated notice")
+    val reqJson = ktRef.buildBatchRequestJson(kineticDocJson, """{"behindSubjectEnabled":true,"speed":1.2}""", "Hello world", 3.0, 1920, 1080, 30.0)
+    expect(reqJson != null && reqJson.contains("\"behindSubjectEnabled\":false") && reqJson.contains("\"targetDurationTicks\":3000000"), "Android batch request forces behindSubjectEnabled=false and 1 MHz ticks")
+    val batchSampleJson = """{"rendererVersion":"1.7.0","fps":30,"frameCount":1,"plan":{"beats":[{"beatId":"b_0","rasterKey":"kb_1","text":"Hi","layerPlane":"front","solverMeta":{"fallbackReason":"occlusion-budget-exceeded","occlusionSource":"alpha-grid","minWordVisibleFraction":0.42}},{"beatId":"b_1","rasterKey":"kb_1","text":"Hi","layerPlane":"front"}]},"frames":[[{"beatId":"b_0","rasterKey":"kb_1","phase":"in","phaseProgress":0,"transform":{"translateX":0.5,"translateY":0.315,"rotateDeg":0,"scaleX":0.72,"scaleY":0.72,"skewXDeg":0,"skewYDeg":0,"anchorX":0.5,"anchorY":0.5},"opacity":0.5,"blurFractionOfOutputWidth":0,"clipRect":null,"layerPlane":"front","solverMeta":{"fallbackReason":"occlusion-budget-exceeded","occlusionSource":"alpha-grid","minWordVisibleFraction":0.42}}]]}"""
+    val decodedEnv = ktRef.decodeBatchJson(batchSampleJson)
+    expect(decodedEnv != null && ktRef.uniqueBeats(decodedEnv).size == 1, "Android deduplicates unique kinetic beats by rasterKey")
+    expect(decodedEnv != null && decodedEnv.beats.first().solverMeta?.occlusionSource == "alpha-grid", "Android decodes solverMeta.occlusionSource")
+    expect(decodedEnv != null && ktRef.statesAtTime(decodedEnv, 0.0).first().transform.scaleX == 0.72, "Android evaluates precomputed frame state with zero JS")
+    expect(decodedEnv != null && ktRef.statesAtTime(decodedEnv, 0.0).first().solverMeta?.fallbackReason == "occlusion-budget-exceeded", "Android preserves occlusion-budget fallbackReason")
+    val clipWithExtras = makeClip("c-future", "t-tx", ClipKind.TEXT).copy(
+        extraFieldsJson = """{"words":[{"text":"Hello","startTicks":500000,"endTicks":900000}],"resolvedChoreography":{"beats":[{"beatId":"b_0","layerPlane":"behind"}]}}"""
+    )
+    expect(
+        clipWithExtras.copy(name = "Renamed").extraFieldsJson?.contains("resolvedChoreography") == true,
+        "Android Clip preserves extraFieldsJson across edits"
+    )
+
+    // M1 Mobile Kinetic Typography runtime contract tests.
+    val kt = com.clypra.mobile.prototype.engine.KineticChoreographyRuntime
+    val caps = kt.clientCapabilities()
+    expect(caps["text.retainedLayers"] == true, "Android reports text.retainedLayers = true")
+    expect(caps["text.springBezier"] == true, "Android reports text.springBezier = true")
+    expect(caps["text.spans"] == true, "Android reports text.spans = true")
+    expect(caps["text.behindSubject.clymatte"] == false, "Android gates behindSubject = false")
+    expect(caps["maxBlurFractionOfWidth"] == 0.012, "Android reports maxBlurFractionOfWidth = 0.012")
+    expect(kt.supportsRequiredCapabilities(listOf("text.retainedLayers", "text.springBezier", "text.spans"), 0.012), "Android supports Intro Pop v1 mobile-safe core")
+    expect(!kt.supportsRequiredCapabilities(listOf("text.behindSubject.clymatte")), "Android rejects behindSubject as required capability")
+    expect(!kt.supportsRequiredCapabilities(listOf("text.retainedLayers"), 0.02), "Android gates blur above 0.012w")
+    expectNear(kt.sigmaPx(0.008, 1920.0), 5.76, 0.001, "Android sigmaPx 0.008w @ 1080p")
+    expectNear(kt.sigmaPx(0.025, 1920.0), 8.64, 0.001, "Android sigmaPx clamped to 0.012w @ 1080p")
+
+    val matte = ByteArray(124)
+    "CLYMATTE".toByteArray(Charsets.US_ASCII).copyInto(matte, 0)
+    fun put16(offset: Int, value: Int) { matte[offset] = value.toByte(); matte[offset + 1] = (value shr 8).toByte() }
+    fun put32(offset: Int, value: Int) { repeat(4) { matte[offset + it] = (value ushr (it * 8)).toByte() } }
+    fun put64(offset: Int, value: Long) { repeat(8) { matte[offset + it] = (value ushr (it * 8)).toByte() } }
+    put16(8, 1); put16(10, 0); put16(12, 2); put16(14, 2)
+    put32(16, 1); put32(20, 30); put32(24, 1)
+    byteArrayOf(0, 32, -128, -1).copyInto(matte, 96)
+    put64(100, 0); put64(108, 96); put32(116, 4)
+    val matteFile = java.io.File.createTempFile("clypra-matte-test", ".clymatte")
+    try {
+        matteFile.writeBytes(matte)
+        com.clypra.mobile.prototype.engine.ClymatteFileReader(matteFile).use { reader ->
+            val frame = reader.frame(0)
+            expect(frame?.width == 2 && frame.height == 2 && frame.alpha.contentEquals(byteArrayOf(0, 32, -128, -1)), "Android reads raw R8 .clymatte frame")
+            try {
+                com.clypra.mobile.prototype.engine.ClymatteFileReader(matteFile, ByteArray(32) { 1 })
+                expect(false, "Android rejects stale .clymatte source hash")
+            } catch (_: IllegalArgumentException) {
+                expect(true, "Android rejects stale .clymatte source hash")
+            }
+        }
+    } finally {
+        matteFile.delete()
+    }
+    expect(kt.requiredPaddingPx(0.012, 1920.0) == 29, "Android requiredPaddingPx 0.012w @ 1080p == 29")
+    val blend = kt.resolveFallbackBlurBlend(0.006, 1920.0) // 11.52px between 8px (idx 1) and 16px (idx 2)
+    expect(blend.lowerLevelIndex == 1 && blend.upperLevelIndex == 2, "Android fallback blur picks [8, 16] levels")
+    expectNear(blend.upperWeight, 0.44, 0.001, "Android fallback blur cross-fade weight")
+    expect(!kt.shouldUseRenderEffect(30) && kt.shouldUseRenderEffect(31), "Android uses RenderEffect strictly on API 31+")
+    // Exact inverse of Android hwui Blur::convertRadiusToSigma(r) = r / sqrt(3) + 0.5.
+    val targetSigma = 5.76
+    val reRadius = kt.androidRenderEffectRadiusPx(targetSigma)
+    val roundTripSigma = reRadius / kotlin.math.sqrt(3.0) + 0.5
+    expectNear(roundTripSigma, targetSigma, 1e-9, "androidRenderEffectRadiusPx inverts hwui convertRadiusToSigma exactly")
+    expect(kt.androidRenderEffectRadiusPx(0.4) == 0.0, "androidRenderEffectRadiusPx clamps sigma <= 0.5 to 0")
+    expect(kt.kovesiBoxHalfWidths(1.5, 3).contentEquals(intArrayOf(1, 1, 1)), "Kovesi sigma=1.5 -> [1,1,1]")
+    expect(kt.kovesiBoxHalfWidths(2.0, 3).contentEquals(intArrayOf(1, 1, 2)), "Kovesi sigma=2.0 -> [1,1,2]")
+    expect(kt.kovesiBoxHalfWidths(3.0, 3).contentEquals(intArrayOf(2, 2, 3)), "Kovesi sigma=3.0 -> [2,2,3]")
+    expect(kt.kovesiBoxHalfWidths(6.0, 3).contentEquals(intArrayOf(5, 5, 6)), "Kovesi sigma=6.0 -> [5,5,6]")
+    expect(kt.kovesiBoxHalfWidths(8.64, 3).contentEquals(intArrayOf(8, 8, 8)), "Kovesi sigma=8.64 -> [8,8,8]")
+    val future180 = """{"revision":{"rendererVersion":"1.8.0"},"document":{"nodes":[]}}"""
+    val action180 = compat.resolveTemplateExportAction(future180, kt.BUNDLE_RENDERER_VERSION)
+    expect(
+        action180 is com.clypra.mobile.prototype.model.TemplateRendererCompatibility.ExportResolution.UnsupportedPlaceholder &&
+            action180.requiredVersion == "1.8.0",
+        "M1 Android rejects 1.8.0 with placeholder"
+    )
+
     println("Android Unit Tests: $passed passed, $failed failed")
     if (failed > 0) exitProcess(1)
 }

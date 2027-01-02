@@ -5,6 +5,7 @@ import { Timeline } from "../Timeline";
 import { useTimelineStore } from "@/store/timelineStore";
 import { useProjectStore } from "@/store/projectStore";
 import { useUIStore } from "@/store/uiStore";
+import { useHistoryStore } from "@/store/historyStore";
 import {
   TIMELINE_CLIP_START_OFFSET_PX,
   timelineTimeToPixel,
@@ -182,6 +183,82 @@ describe("Timeline click behavior", () => {
     fireEvent.click(screen.getByText("Playhead"));
 
     expect(seekMock).not.toHaveBeenCalled();
+  });
+
+  it("starts marquee selection from the visible empty lane area beyond zoomed-out content", () => {
+    useTimelineStore.setState({
+      tracks: [{ id: "track-1", type: "video", name: "Video 1", muted: false, locked: false, visible: true, height: 68 }],
+      clips: [
+        {
+          id: "c1",
+          trackId: "track-1",
+          mediaId: "m1",
+          startTime: 0,
+          duration: 3,
+          trimIn: 0,
+          trimOut: 3,
+          x: 0,
+          y: 0,
+          width: 100,
+          height: 100,
+          opacity: 1,
+          rotation: 0,
+        },
+      ],
+      pixelsPerSecond: 12,
+    });
+    const { container } = render(<Timeline />);
+    const scroller = container.querySelector("#timeline-tracks-container") as HTMLDivElement;
+    const clip = screen.getByTestId("mock-clip-c1");
+    scroller.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        right: 1200,
+        bottom: 500,
+        width: 1200,
+        height: 500,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    clip.getBoundingClientRect = () =>
+      ({
+        left: 450,
+        top: 80,
+        right: 550,
+        bottom: 125,
+        width: 100,
+        height: 45,
+        x: 450,
+        y: 80,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    scroller.setPointerCapture = vi.fn();
+    scroller.hasPointerCapture = vi.fn(() => true);
+    scroller.releasePointerCapture = vi.fn();
+
+    fireEvent.pointerDown(scroller, {
+      button: 0,
+      pointerId: 31,
+      clientX: 900,
+      clientY: 200,
+    });
+    fireEvent.pointerMove(scroller, {
+      pointerId: 31,
+      clientX: 440,
+      clientY: 70,
+    });
+
+    expect(screen.getByTestId("timeline-selection-marquee")).toBeInTheDocument();
+    expect(useUIStore.getState().selectedClipIds).toEqual(["c1"]);
+
+    fireEvent.pointerUp(scroller, {
+      pointerId: 31,
+      clientX: 440,
+      clientY: 70,
+    });
+    expect(useUIStore.getState().selectedClipIds).toEqual(["c1"]);
   });
 
   it("reveals a clip selected from the program preview", () => {
@@ -455,6 +532,26 @@ describe("Timeline drag interactions", () => {
       ],
       recentProjects: [],
     });
+  });
+
+  it.each(["Delete", "Backspace"].flatMap((key) => [
+    { key, selected: ["c1"], remaining: [["c2", 3], ["c3", 5]] },
+    { key, selected: ["c1", "c2"], remaining: [["c3", 5]] },
+  ]))("removes $selected without rippling on $key", ({ key, selected, remaining }) => {
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    useHistoryStore.getState().clear();
+    useTimelineStore.setState((state) => ({ captionTracks: [], gaps: [], transitions: [],
+      clips: [...state.clips, { ...state.clips[1], id: "c3", startTime: 5 }] }));
+    useUIStore.setState({ selectedClipIds: selected, selectedGapId: null, selectedTransitionId: null,
+      showExportModal: false, showNewProjectModal: false, showSettingsModal: false,
+      showTransferModal: false, showAccountModal: false, pasteAttributesDialogOpen: false });
+    render(<Timeline />);
+    fireEvent.keyDown(window, { key });
+    expect(useTimelineStore.getState().clips.map((clip) => [clip.id, clip.startTime])).toEqual(remaining);
+    act(() => useHistoryStore.getState().undo());
+    expect(useTimelineStore.getState().clips.map((clip) => clip.id).sort()).toEqual(["c1", "c2", "c3"]);
+    useHistoryStore.getState().clear();
+    focus.mockRestore();
   });
 
   const setupRects = (container: HTMLElement) => {

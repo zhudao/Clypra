@@ -23,6 +23,7 @@ import type { SmartOverlayClip } from "@/types/smartOverlay";
  * Image sequence export options.
  */
 export interface ExportSequenceOptions {
+  captionTracks?: import("@/types/captions").CaptionTrack[];
   /** Timeline clips */
   clips: Clip[];
 
@@ -211,9 +212,10 @@ export async function exportSequence(
           clips,
           tracks,
           assets,
-          project,
+          project, options.captionTracks ?? [],
           epoch,
           transitions,
+          undefined,
         );
         let blob: Blob;
         const frameKey = startFrameIndex + i;

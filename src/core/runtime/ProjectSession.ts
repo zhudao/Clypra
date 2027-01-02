@@ -77,6 +77,7 @@ import {
   installDiagnostics,
 } from "@/core/monitoring/ResourceTracker";
 import { getFrameStartTime } from "@/lib/utils/frameTime";
+import { resolveDrawableTextSources } from "@/core/render/textRenderSourcePolicy";
 import { perfLogService } from "@/services/perfLogService";
 
 type SessionLoadStage =
@@ -351,7 +352,7 @@ export class ProjectSession {
       const project = projectStore.useProjectStore.getState().project;
       if (!project || project.id !== this.projectId) return;
 
-      const { clips, tracks, transitions } = timelineStore.useTimelineStore.getState();
+      const { clips, tracks, transitions, captionTracks } = timelineStore.useTimelineStore.getState();
       const mediaAssets = projectStore.useProjectStore.getState().mediaAssets;
       const frameRate = Math.max(1, project.frameRate ?? 30);
       const targetTime = atTime ?? clip.startTime;
@@ -365,14 +366,13 @@ export class ProjectSession {
         effectiveClips,
         tracks,
         mediaAssets,
-        project,
+        project, captionTracks,
         transitions,
       );
 
-      const textLayers = scene.visualLayers.filter(
-        (layer): layer is import("@/core/evaluation/types").EvaluatedTextLayer =>
-          layer.layerType === "text" && (layer.clipId === clip.id || layer.layerId.startsWith(clip.id)),
-      );
+      const textLayers = resolveDrawableTextSources(scene, "session-prewarm")
+        .map((route) => route.layer)
+        .filter((layer) => layer.clipId === clip.id || layer.layerId.startsWith(clip.id));
       const imageLayers = scene.visualLayers.filter(
         (layer) =>
           layer.layerType === "media" &&
@@ -1329,7 +1329,7 @@ export class ProjectSession {
     const project = projectStore.useProjectStore.getState().project;
     if (!project || project.id !== this.projectId) return false;
 
-    const { clips, tracks, transitions } =
+    const { clips, tracks, transitions, captionTracks } =
       timelineStore.useTimelineStore.getState();
     const mediaAssets = projectStore.useProjectStore.getState().mediaAssets;
     const assetMap = new Map(mediaAssets.map((a) => [a.id, a]));
@@ -1395,11 +1395,11 @@ export class ProjectSession {
         clips,
         tracks,
         mediaAssets,
-        project,
+        project, captionTracks,
         transitions,
       );
-      const textLayers = scene.visualLayers.filter(
-        (layer) => layer.layerType === "text",
+      const textLayers = resolveDrawableTextSources(scene, "session-prewarm").map(
+        (route) => route.layer,
       );
       const imageLayers = scene.visualLayers.filter(
         (layer) =>

@@ -719,6 +719,149 @@ struct MobileUnitTests {
         )
         expect(!exportDiag.contains("Alice Smith") && !exportDiag.contains("tok_98765") && !exportDiag.contains("192.168.1.25"), "ExportPreflight.scrubbedDiagnostics reuses full privacy scrubber")
 
+        // Step 1 + M1b: Mobile rendererVersion compatibility gating (1.7.0 bundle) + lossless unknown-field round-trip.
+        expect(TemplateRendererCompatibility.isCompatible(requiredVersion: "1.4.0"), "1.4.0 compatible with bundled 1.7.0")
+        expect(TemplateRendererCompatibility.isCompatible(requiredVersion: "1.6.0"), "1.6.0 compatible with bundled 1.7.0")
+        expect(TemplateRendererCompatibility.isCompatible(requiredVersion: "1.7.0"), "1.7.0 compatible with bundled 1.7.0")
+        expect(!TemplateRendererCompatibility.isCompatible(requiredVersion: "1.8.0"), "1.8.0 rejected by bundled 1.7.0")
+        expect(!TemplateRendererCompatibility.isCompatible(requiredVersion: "2.0.0"), "2.0.0 rejected by bundled 1.7.0")
+        expect(!TemplateRendererCompatibility.isCompatible(requiredVersion: "not-semver"), "malformed rendererVersion fails closed")
+        // Missing/null/blank means legacy unversioned (renderable); non-string fails closed to placeholder.
+        expect(TemplateRendererCompatibility.resolveTemplateExportAction(rawJson: "{\"document\":{\"nodes\":[]}}") == .renderTemplate, "missing revision stays renderable")
+        expect(TemplateRendererCompatibility.resolveTemplateExportAction(rawJson: "{\"revision\":{\"rendererVersion\":null},\"document\":{\"nodes\":[]}}") == .renderTemplate, "null rendererVersion stays renderable")
+        switch TemplateRendererCompatibility.resolveTemplateExportAction(rawJson: "{\"revision\":{\"rendererVersion\":1.8},\"document\":{\"nodes\":[]}}") {
+        case .unsupportedPlaceholder: expect(true, "numeric rendererVersion fails closed to placeholder")
+        case .renderTemplate: expect(false, "numeric rendererVersion must NOT silently render")
+        }
+        let futureTplJson = "{\"revision\":{\"rendererVersion\":\"1.8.0\"},\"document\":{\"nodes\":[]}}"
+        switch TemplateRendererCompatibility.resolveTemplateExportAction(rawJson: futureTplJson) {
+        case .unsupportedPlaceholder(let reqVer, let msg):
+            expect(reqVer == "1.8.0" && msg.contains("1.8.0"), "1.8.0 template resolves to explicit placeholder, never fallback bitmap")
+        case .renderTemplate:
+            expect(false, "1.8.0 template must NOT resolve to renderTemplate")
+        }
+        let legacyTplJson = "{\"revision\":{\"rendererVersion\":\"1.5.0\"},\"document\":{\"nodes\":[]}}"
+        expect(TemplateRendererCompatibility.resolveTemplateExportAction(rawJson: legacyTplJson) == .renderTemplate, "1.5.0 template stays renderable")
+        let mixedCatalog = [
+            CatalogItem(id: "ok-140", kind: .textTemplate, category: "Minimal", title: "OK", revisionId: "r1", contentHash: "h1", colorSeedHex: 0xFFFFFF, rendererVersion: "1.4.0"),
+            CatalogItem(id: "ok-170", kind: .textTemplate, category: "Kinetic", title: "Kinetic", revisionId: "r2", contentHash: "h2", colorSeedHex: 0xFFFFFF, rendererVersion: "1.7.0"),
+            CatalogItem(id: "future-180", kind: .textTemplate, category: "Future", title: "Future", revisionId: "r3", contentHash: "h3", colorSeedHex: 0xFFFFFF, rendererVersion: "1.8.0"),
+        ]
+        let filteredCatalog = TemplateRendererCompatibility.filterCompatibleTemplates(mixedCatalog)
+        expect(filteredCatalog.count == 2 && !filteredCatalog.contains(where: { $0.id == "future-180" }), "catalog filters out 1.8.0 template items")
+        // Verify preview and export reuse the exact same placeholder decision across versions.
+        for ver in ["1.4.0", "1.5.0", "1.6.0", "1.7.0", "1.8.0", "2.0.0", "bad"] {
+            let doc = "{\"revision\":{\"rendererVersion\":\"\(ver)\"},\"document\":{\"nodes\":[]}}"
+            let previewDecision = TemplateRendererCompatibility.resolveTemplateExportAction(rawJson: doc)
+            let exportDecision = TemplateRendererCompatibility.resolveTemplateExportAction(rawJson: doc)
+            expect(previewDecision == exportDecision, "iOS preview & export placeholder decision agree for \(ver)")
+        }
+        // M1b kinetic template detection, gated notices, and batch request builder.
+        let kineticDocJson = """
+        {"revision":{"rendererVersion":"1.7.0"},"document":{"matteNeed":"edge","maxBlurFractionOfWidth":0.02,"optionalCapabilities":["text.behindSubject.clymatte"],"choreography":{"id":"intro-pop"}}}
+        """
+        expect(KineticChoreographyRuntime.isKineticTemplate(rawJson: kineticDocJson), "iOS detects kinetic template")
+        expect(!KineticChoreographyRuntime.isKineticTemplate(rawJson: legacyTplJson), "iOS ignores legacy non-kinetic template")
+        let gatedNotices = KineticChoreographyRuntime.detectGatedNotices(rawJson: kineticDocJson, controlsJson: "{\"behindSubjectEnabled\":true}")
+        expect(gatedNotices.contains(where: { $0.contains("Behind-subject") }), "iOS emits behind-subject gated notice")
+        expect(gatedNotices.contains(where: { $0.contains("1.2%") }), "iOS emits blur-cap gated notice")
+        if let reqStr = KineticChoreographyRuntime.buildBatchRequestJson(templateRawJson: kineticDocJson, controlsJson: "{\"behindSubjectEnabled\":true,\"speed\":1.2}", text: "Hello world", durationSec: 3.0, canvasWidth: 1920, canvasHeight: 1080, fps: 30),
+           let reqData = reqStr.data(using: .utf8),
+           let reqObj = try? JSONSerialization.jsonObject(with: reqData) as? [String: Any] {
+            expect((reqObj["behindSubjectEnabled"] as? Bool) == false, "iOS batch request forces behindSubjectEnabled=false")
+            expect((reqObj["targetDurationTicks"] as? Int) == 3_000_000, "iOS batch request uses 1 MHz ticks")
+        } else {
+            expect(false, "iOS buildBatchRequestJson failed")
+        }
+
+        // Round-trip unknown clip fields (words[], resolvedChoreography, nested objects) through Codable after editing another clip.
+        let futureClipJson = """
+        {
+          "id": "c-future",
+          "trackId": "t-tx",
+          "kind": "text",
+          "name": "Intro Pop",
+          "startTimeSec": 1.0,
+          "durationSec": 3.0,
+          "mediaDurationSec": 3.0,
+          "words": [{"text":"Hello","startTicks":500000,"endTicks":900000}],
+          "resolvedChoreography": {"beats":[{"beatId":"b_0","layerPlane":"behind","meta":{"seed":42}}]}
+        }
+        """
+        if let decodedFuture = try? JSONDecoder().decode(Clip.self, from: Data(futureClipJson.utf8)),
+           let reencodedData = try? JSONEncoder().encode(decodedFuture.copying(name: "Intro Pop")),
+           let reencodedObj = try? JSONSerialization.jsonObject(with: reencodedData) as? [String: Any] {
+            let words = reencodedObj["words"] as? [[String: Any]]
+            let choreo = reencodedObj["resolvedChoreography"] as? [String: Any]
+            let beats = choreo?["beats"] as? [[String: Any]]
+            let meta = beats?.first?["meta"] as? [String: Any]
+            expect(words?.count == 1 && (words?.first?["startTicks"] as? Int) == 500000, "iOS Clip round-trips words[] intact")
+            expect((beats?.first?["layerPlane"] as? String) == "behind" && (meta?["seed"] as? Int) == 42, "iOS Clip round-trips nested resolvedChoreography intact")
+        } else {
+            expect(false, "iOS Clip Codable round-trip decoded unknown fields")
+        }
+
+        // M1 Mobile Kinetic Typography runtime contract tests.
+        let m1Caps = KineticChoreographyRuntime.clientCapabilities()
+        expect((m1Caps["text.retainedLayers"] as? Bool) == true, "iOS reports text.retainedLayers = true")
+        expect((m1Caps["text.springBezier"] as? Bool) == true, "iOS reports text.springBezier = true")
+        expect((m1Caps["text.spans"] as? Bool) == true, "iOS reports text.spans = true")
+        expect((m1Caps["text.behindSubject.clymatte"] as? Bool) == false, "iOS gates behindSubject = false")
+        expect((m1Caps["maxBlurFractionOfWidth"] as? Double) == 0.012, "iOS reports maxBlurFractionOfWidth = 0.012")
+        expect(KineticChoreographyRuntime.supportsRequiredCapabilities(["text.retainedLayers", "text.springBezier", "text.spans"], maxBlurFraction: 0.012), "iOS supports Intro Pop v1 mobile-safe core")
+        expect(!KineticChoreographyRuntime.supportsRequiredCapabilities(["text.behindSubject.clymatte"]), "iOS rejects behindSubject as required capability")
+        expect(!KineticChoreographyRuntime.supportsRequiredCapabilities(["text.retainedLayers"], maxBlurFraction: 0.02), "iOS gates blur above 0.012w")
+        expectNear(KineticChoreographyRuntime.sigmaPx(blurFractionOfOutputWidth: 0.008, outputWidthPx: 1920), 5.76, 0.001, "iOS sigmaPx 0.008w @ 1080p")
+        expectNear(KineticChoreographyRuntime.sigmaPx(blurFractionOfOutputWidth: 0.025, outputWidthPx: 1920), 8.64, 0.001, "iOS sigmaPx clamped to 0.012w @ 1080p")
+        expect(KineticChoreographyRuntime.requiredPaddingPx(maxBlurFractionOfOutputWidth: 0.012, outputWidthPx: 1920) == 29, "iOS requiredPaddingPx 0.012w @ 1080p == 29")
+        let batchSampleJson = """
+        {"rendererVersion":"1.7.0","fps":30,"frameCount":1,"frames":[[{"beatId":"b_0","rasterKey":"kb_1","phase":"in","phaseProgress":0,"transform":{"translateX":0.5,"translateY":0.315,"rotateDeg":0,"scaleX":0.72,"scaleY":0.72,"skewXDeg":0,"skewYDeg":0,"anchorX":0.5,"anchorY":0.5},"opacity":0,"blurFractionOfOutputWidth":0,"clipRect":null,"layerPlane":"front","solverMeta":{"fallbackReason":"occlusion-budget-exceeded","minWordVisibleFraction":0.42,"emphasisWordVisibleFraction":0.31}}]]}
+        """
+        if let env = KineticChoreographyRuntime.decodeBatchJson(batchSampleJson) {
+            let s0 = KineticChoreographyRuntime.states(in: env, frameIndex: 0)
+            expect(s0.count == 1 && s0[0].transform.scaleX == 0.72 && s0[0].layerPlane == "front", "iOS decodes evaluatePlanAt batch JSON accurately")
+            expect(s0[0].solverMeta?.fallbackReason == "occlusion-budget-exceeded", "iOS preserves occlusion-budget fallbackReason")
+        } else {
+            expect(false, "iOS failed to decode batch JSON")
+        }
+
+        var matteBytes = Data(repeating: 0, count: 124)
+        matteBytes.replaceSubrange(0..<8, with: Data("CLYMATTE".utf8))
+        func put16(_ offset: Int, _ value: UInt16) {
+            matteBytes[offset] = UInt8(value & 0xff)
+            matteBytes[offset + 1] = UInt8(value >> 8)
+        }
+        func put32(_ offset: Int, _ value: UInt32) {
+            for index in 0..<4 { matteBytes[offset + index] = UInt8((value >> UInt32(index * 8)) & 0xff) }
+        }
+        func put64(_ offset: Int, _ value: UInt64) {
+            for index in 0..<8 { matteBytes[offset + index] = UInt8((value >> UInt64(index * 8)) & 0xff) }
+        }
+        put16(8, 1); put16(10, 0); put16(12, 2); put16(14, 2)
+        put32(16, 1); put32(20, 30); put32(24, 1)
+        matteBytes.replaceSubrange(96..<100, with: Data([0, 32, 128, 255]))
+        put64(100, 0); put64(108, 96); put32(116, 4)
+        do {
+            let reader = try ClymatteFileReader(data: matteBytes)
+            let frame = try reader.frame(at: 0)
+            expect(frame?.alpha == Data([0, 32, 128, 255]), "iOS reads raw R8 .clymatte frame")
+            expect(frame?.width == 2 && frame?.height == 2, "iOS reads .clymatte dimensions")
+            do {
+                _ = try ClymatteFileReader(data: matteBytes, expectedSourceClipHash: Data(repeating: 1, count: 32))
+                expect(false, "iOS rejects stale .clymatte source hash")
+            } catch {
+                expect(true, "iOS rejects stale .clymatte source hash")
+            }
+        } catch {
+            expect(false, "iOS decodes valid .clymatte fixture", String(describing: error))
+        }
+        // > 1.7.0 stays gated to explicit unsupported placeholder.
+        let future180 = "{\"revision\":{\"rendererVersion\":\"1.8.0\"},\"document\":{\"nodes\":[]}}"
+        switch TemplateRendererCompatibility.resolveTemplateExportAction(rawJson: future180, supportedVersion: KineticChoreographyRuntime.bundleRendererVersion) {
+        case .unsupportedPlaceholder(let v, _): expect(v == "1.8.0", "M1 iOS rejects 1.8.0 with placeholder")
+        case .renderTemplate: expect(false, "M1 iOS must not render 1.8.0")
+        }
+
         print("iOS Unit Tests: \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

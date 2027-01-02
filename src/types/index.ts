@@ -854,6 +854,23 @@ export interface TextRunStyle {
   /** Release 8k: Highlight pill/box color drawn behind this word/run. */
   highlightColor?: string;
   highlightRadius?: number;
+  /** Optional shape and progress for word highlight backgrounds. */
+  highlightShape?: "fill" | "outline" | "band" | "sweep";
+  highlightProgress?: number;
+  /** Optional word-highlight geometry in em units. */
+  highlightPaddingXEm?: number;
+  highlightPaddingYEm?: number;
+  highlightGapEm?: number;
+  underlineColor?: string;
+  underlineDouble?: boolean;
+  underlineOffsetEm?: number;
+  underlineWidthEm?: number;
+  underlineGapEm?: number;
+  underlineBackingColor?: string;
+  glowColor?: string;
+  glowBlur?: number;
+  /** Skip the layer's outline for dark text on a light highlight. */
+  suppressStroke?: boolean;
   /** Release 8k: Draw-on underline progress in [0, 1] (1 = full underline). */
   underlineProgress?: number;
 }
@@ -992,6 +1009,20 @@ export interface TextClip extends Clip {
   customization?: any;
   /** Role of the text clip: caption for subtitles, title for decorative text/graphics */
   textRole?: "caption" | "title";
+  /** Legacy caption without an unambiguous canonical cue. */
+  captionDetached?: boolean;
+  /** Canonical CaptionCue projected by this timeline clip. */
+  captionCueId?: string;
+  /** Canonical kinetic group projected by this timeline clip. */
+  captionGroupId?: string;
+  /** Fingerprint of the track-owned choreography, for derived caption bars. */
+  captionPlanHash?: string;
+  captionCueIds?: string[];
+  /** Independent text layer created from a kinetic group. */
+  convertedKinetic?: boolean;
+  convertedKineticBounds?: { x: number; y: number; width: number; height: number; rotation: number };
+  resolvedChoreography?: import("@clypra-studio/engine").ResolvedChoreographyPlan;
+  kineticOverrides?: Record<string, import("@clypra-studio/engine").BeatOverrideDelta>;
   /** ID of the source media clip on the timeline linked to this caption */
   linkedClipId?: string;
   /** ID of the canonical media transcript in project.transcripts */

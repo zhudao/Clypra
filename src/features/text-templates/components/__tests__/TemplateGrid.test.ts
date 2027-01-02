@@ -13,4 +13,10 @@ describe("TemplateGrid API-only catalog behavior", () => {
 
     expect(merged).toEqual(remote);
   });
+
+  it("keeps kinetic caption presets out of the Text template picker", () => {
+    const remote = [{ id: "remote-kinetic" } as any];
+    expect(mergeCategoryTemplates(remote, "kinetic-type")).toEqual([]);
+    expect(mergeCategoryTemplates(remote, "title-card")).toEqual(remote);
+  });
 });

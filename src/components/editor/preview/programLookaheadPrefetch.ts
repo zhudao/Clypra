@@ -1,4 +1,5 @@
 import { evaluateTimelineSceneCached } from "@/core/evaluation";
+import { resolveDrawableTextSources } from "@/core/render/textRenderSourcePolicy";
 import type { PrecomputedSceneVersions } from "@/core/evaluation/evaluator";
 import { ensureNativeFontsRegistered } from "@/core/fonts/nativeFontRegistry";
 import type { NativeRasterBridge } from "@/core/render/nativeRasterBridge";
@@ -35,6 +36,7 @@ export interface ProgramLookaheadPrefetchState {
 }
 
 export interface ProgramLookaheadRenderState {
+  captionTracks: import("@/types/captions").CaptionTrack[];
   project: Project | null | undefined;
   clips: Clip[];
   tracks: Track[];
@@ -162,13 +164,13 @@ export function createProgramLookaheadPrefetch<
         state.clips,
         state.tracks,
         state.mediaAssets,
-        project,
+        project, state.captionTracks,
         state.epoch,
         state.transitions,
         state.sceneVersions,
       );
-      const textLayers = scene.visualLayers.filter(
-        (layer) => layer.layerType === "text",
+      const textLayers = resolveDrawableTextSources(scene, "prefetch").map(
+        (route) => route.layer,
       );
       const imageLayers = scene.visualLayers.filter(
         (layer) =>
@@ -284,7 +286,7 @@ export function createProgramLookaheadPrefetch<
         state.clips,
         state.tracks,
         state.mediaAssets,
-        project,
+        project, state.captionTracks,
         state.epoch,
         state.transitions,
         state.sceneVersions,
@@ -410,7 +412,7 @@ export function createProgramLookaheadPrefetch<
         state.clips,
         state.tracks,
         state.mediaAssets,
-        project,
+        project, state.captionTracks,
         state.epoch,
         state.transitions,
         state.sceneVersions,

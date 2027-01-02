@@ -20,6 +20,7 @@ import { NativeRasterBridge } from "@/core/render/nativeRasterBridge";
 import type { SmartOverlayClip } from "@/types/smartOverlay";
 
 export interface ExportFrameOptions {
+  captionTracks?: import("@/types/captions").CaptionTrack[];
   /** Timeline time to export */
   time: number;
 
@@ -83,9 +84,10 @@ export async function exportFrame(options: ExportFrameOptions): Promise<Blob> {
     clips,
     tracks,
     assets,
-    project,
+    project, options.captionTracks ?? [],
     epoch,
     transitions,
+    undefined,
   );
 
   // Native Tauri export is authoritative for a project-sized scene that the

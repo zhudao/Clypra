@@ -6,9 +6,9 @@ import type {
 } from "@/core/evaluation/types";
 import {
   resolveTextTemplateArtifact,
-  renderCaptionToCanvas,
   getCaptionPreset,
 } from "@clypra-studio/engine";
+import { renderEditorCaption } from "@/core/captions/renderCaption";
 import {
   effectBleed,
   measureTextEffectContentBounds,
@@ -39,6 +39,21 @@ import { getTextAnimationPreset } from "@/features/text-animations/animationCata
 import { isGlyphAnimatedPreset } from "@/core/animation/glyphAnimator";
 import { resolveMotionPhaseDurations } from "@/core/animation/motionPresets";
 import { dlog } from "@/lib/devLog";
+import { resolveCanonicalFamily } from "@/core/fonts/fontRegistry";
+import { createKineticBeatTextLayer } from "@/core/render/kineticCaptionBeatLayer";
+import { resolveKineticBeatLayersAt, kineticSnapshotsBounds, type KineticBeatLayerSnapshot, type RetainedKineticBeatEntry } from "@/core/render/kineticBeatLayers";
+import { resolveDrawableTextSources } from "@/core/render/textRenderSourcePolicy";
+import {
+  clearTextVisualSnapshots,
+  deleteTextVisualSnapshot,
+  getTextVisualSnapshot,
+  setTextVisualSnapshot,
+  subscribeToTextVisualSnapshot,
+  type TextVisualSnapshot,
+} from "@/core/render/textVisualSnapshotRegistry";
+
+const browserKineticCache = new Map<string, RetainedKineticBeatEntry>();
+const browserKineticAssets = new Map<string, NativeTextRasterAsset>();
 
 // ─── Module-level worker client singleton ────────────────────────────────────
 //
@@ -101,6 +116,8 @@ export interface NativeTextRasterAsset {
   rgba: Uint8ClampedArray | number[];
   width: number;
   height: number;
+  /** Physical pixels per project-space unit for this raster. */
+  rasterScale?: number;
   x: number;
   y: number;
   rotation: number;
@@ -110,6 +127,7 @@ export interface NativeTextRasterAsset {
   isText: true;
   /** Whether rasterization timed out waiting for the font and used system fallback. */
   isFallbackFont?: boolean;
+  fontResolved?: boolean;
   /** Cropped template textures use absolute project-space placement. */
   positionMode?: "centered" | "absolute";
   /**
@@ -186,17 +204,7 @@ export function measureVisibleAlphaBounds(
  * clip transform, these bounds describe the exact quad painted by a renderer
  * after point-text expansion, raster bleed, and display scaling.
  */
-export interface TextVisualSnapshot {
-  x: number;
-  y: number;
-  displayWidth: number;
-  displayHeight: number;
-  /** Canvas-space pivot used by the canvas renderer for this texture. */
-  pivotX: number;
-  pivotY: number;
-  /** Whether this geometry is known to exclude point-text layout slack. */
-  selectionBoundsTight: boolean;
-}
+export type { TextVisualSnapshot } from "@/core/render/textVisualSnapshotRegistry";
 
 /**
  * Browser program-preview bridge for text layers. Desktop uses the native
@@ -205,35 +213,11 @@ export interface TextVisualSnapshot {
  * semantics remain package-owned and only final bitmap placement lives here.
  */
 const browserImageCache = new Map<string, HTMLImageElement>();
-const browserTextVisualSnapshotsByLayerId = new Map<
-  string,
-  TextVisualSnapshot
->();
-const browserTextVisualSnapshotListenersByLayerId = new Map<
-  string,
-  Set<() => void>
->();
-
 function setBrowserTextVisualSnapshot(
   layerId: string,
   snapshot: TextVisualSnapshot,
 ): void {
-  const previous = browserTextVisualSnapshotsByLayerId.get(layerId);
-  browserTextVisualSnapshotsByLayerId.set(layerId, snapshot);
-  if (
-    previous?.x === snapshot.x &&
-    previous.y === snapshot.y &&
-    previous.displayWidth === snapshot.displayWidth &&
-    previous.displayHeight === snapshot.displayHeight &&
-    previous.pivotX === snapshot.pivotX &&
-    previous.pivotY === snapshot.pivotY &&
-    previous.selectionBoundsTight === snapshot.selectionBoundsTight
-  ) {
-    return;
-  }
-  browserTextVisualSnapshotListenersByLayerId
-    .get(layerId)
-    ?.forEach((listener) => listener());
+  setTextVisualSnapshot(layerId, snapshot);
 }
 
 /**
@@ -244,7 +228,7 @@ function setBrowserTextVisualSnapshot(
 export function getBrowserTextVisualSnapshot(
   layerId: string,
 ): TextVisualSnapshot | undefined {
-  return browserTextVisualSnapshotsByLayerId.get(layerId);
+  return getTextVisualSnapshot(layerId);
 }
 
 /** Subscribe to one browser-painted layer's visual-geometry changes. */
@@ -252,18 +236,7 @@ export function subscribeToBrowserTextVisualSnapshot(
   layerId: string,
   listener: () => void,
 ): () => void {
-  let listeners = browserTextVisualSnapshotListenersByLayerId.get(layerId);
-  if (!listeners) {
-    listeners = new Set();
-    browserTextVisualSnapshotListenersByLayerId.set(layerId, listeners);
-  }
-  listeners.add(listener);
-  return () => {
-    listeners?.delete(listener);
-    if (listeners?.size === 0) {
-      browserTextVisualSnapshotListenersByLayerId.delete(layerId);
-    }
-  };
+  return subscribeToTextVisualSnapshot(layerId, listener);
 }
 
 /** Exported for testing only. */
@@ -311,10 +284,9 @@ export async function paintCanvasLayersToCanvas(
     ctx.fillRect(0, 0, canvas.width, canvas.height);
   }
 
-  const textLayers = scene.visualLayers.filter(
-    (layer): layer is EvaluatedTextLayer =>
-      layer.layerType === "text" && layer.opacity > 0,
-  );
+  const textRoutes = resolveDrawableTextSources(scene, "canvas-preview");
+  const textLayers = textRoutes.map((route) => route.layer);
+  const kineticLayerIds = new Set(textRoutes.filter((route) => route.source === "kinetic-beat").map((route) => route.layer.layerId));
   const mediaLayers = scene.visualLayers.filter(
     (layer): layer is EvaluatedMediaLayer =>
       layer.layerType === "media" &&
@@ -336,19 +308,72 @@ export async function paintCanvasLayersToCanvas(
       browserTextAssetByLayerId.delete(layerId);
       browserTextAssetKeyByLayerId.delete(layerId);
       browserTextLayoutKeyByLayerId.delete(layerId);
-      if (browserTextVisualSnapshotsByLayerId.delete(layerId)) {
-        browserTextVisualSnapshotListenersByLayerId
-          .get(layerId)
-          ?.forEach((listener) => listener());
-      }
+      deleteTextVisualSnapshot(layerId);
     }
   }
 
   const textResultsByLayerId = new Map<string, NativeTextRasterAsset>();
+  const projectWidth = Math.max(1, scene.metadata.canvasWidth || canvas.width || 1920);
+  const projectHeight = Math.max(1, scene.metadata.canvasHeight || canvas.height || 1080);
+  const kineticSnapshotsByLayerId = new Map<string, KineticBeatLayerSnapshot[]>();
+  {
+    for (const layer of textLayers) {
+      if (!kineticLayerIds.has(layer.layerId)) continue;
+      const plan = layer.resolvedChoreography;
+      if (!plan?.beats?.length) continue;
+      const result = await resolveKineticBeatLayersAt({
+        plan,
+        groupTransform: layer.captionGroupTransform,
+        tTicks: Math.max(0, Math.round(((layer.time ?? 0) - (layer.clipStartTime ?? 0)) * 1_000_000)),
+        fps: plan.fps || 30,
+        outputWidthPx: projectWidth,
+        outputHeightPx: projectHeight,
+        hasBakedMatte: false,
+        cache: browserKineticCache,
+        onEvict: (entry) => { browserKineticAssets.delete(entry.cacheKey); },
+        prefetchHighlight: phase === "visible-playback" || phase === "interactive-preview",
+        rasterizeBeat: async (beat, spec) => {
+          const beatLayer = createKineticBeatTextLayer(
+            layer, beat, projectWidth, projectHeight, spec.padPx,
+          );
+          const asset = await rasterizeTextLayerForNative(beatLayer, {
+            phase,
+            rendererPath: "webview-canvas",
+            deferTelemetry: true,
+          });
+          browserKineticAssets.set(spec.cacheKey, asset);
+          return { assetId: spec.cacheKey, widthPx: asset.width, heightPx: asset.height, padPx: spec.padPx,
+            fontResolved: asset.fontResolved };
+        },
+      });
+      kineticSnapshotsByLayerId.set(layer.layerId, result.snapshots);
+      const bounds = kineticSnapshotsBounds(result.snapshots, projectWidth, projectHeight);
+      if (bounds) {
+        setBrowserTextVisualSnapshot(layer.layerId, {
+          x: bounds.x,
+          y: bounds.y,
+          displayWidth: bounds.width,
+          displayHeight: bounds.height,
+          pivotX: bounds.x + bounds.width / 2,
+          pivotY: bounds.y + bounds.height / 2,
+          selectionBoundsTight: true,
+        });
+      }
+      dlog.info("text", "kinetic.retained.dispatch", {
+        layerId: layer.layerId,
+        beatsVisible: result.snapshots.length,
+        reRasterCount: result.reRasterCount,
+        cacheHitCount: result.cacheHitCount,
+        rasterScale: 1,
+        path: "retained",
+        rendererPath: "webview-canvas",
+      });
+    }
+  }
 
   const rasterResults = await Promise.allSettled(
-    textLayers.map(async (layer) => {
-      const rasterKey = buildNativeTextRasterKey(layer);
+    textLayers.filter((layer) => !kineticLayerIds.has(layer.layerId)).map(async (layer) => {
+      const rasterKey = `${buildNativeTextRasterKey(layer)}:web-rs2`;
       const layoutKey = buildNativeTextLayoutKey(layer);
       const previous = browserTextAssetByLayerId.get(layer.layerId);
       if (
@@ -371,6 +396,7 @@ export async function paintCanvasLayersToCanvas(
           phase,
           rendererPath: "webview-canvas",
           deferTelemetry: true,
+          rasterScale: 2,
         });
         browserTextRasterCache.set(rasterKey, rasterPromise);
         while (browserTextRasterCache.size > MAX_BROWSER_TEXT_RASTER_ENTRIES) {
@@ -433,13 +459,14 @@ export async function paintCanvasLayersToCanvas(
             try {
               diagnostics.cacheByLayerId[layer.layerId] = "fallback";
               const fallbackLayer = createCanvasTextFallbackLayer(layer);
-              const fallbackKey = buildNativeTextRasterKey(fallbackLayer);
+              const fallbackKey = `${buildNativeTextRasterKey(fallbackLayer)}:web-rs2`;
               let fallbackPromise = browserTextRasterCache.get(fallbackKey);
               if (!fallbackPromise) {
                 fallbackPromise = rasterizeTextLayerForNative(fallbackLayer, {
                   phase,
                   rendererPath: "webview-canvas",
                   deferTelemetry: true,
+                  rasterScale: 2,
                 });
                 browserTextRasterCache.set(fallbackKey, fallbackPromise);
               }
@@ -473,7 +500,7 @@ export async function paintCanvasLayersToCanvas(
       } catch (error) {
         diagnostics.cacheByLayerId[layer.layerId] = "fallback";
         const fallbackLayer = createCanvasTextFallbackLayer(layer);
-        const fallbackKey = buildNativeTextRasterKey(fallbackLayer);
+        const fallbackKey = `${buildNativeTextRasterKey(fallbackLayer)}:web-rs2`;
         let fallbackPromise = browserTextRasterCache.get(fallbackKey);
         if (!fallbackPromise) {
           fallbackPromise = rasterizeCanvasTextWithFallback(
@@ -517,14 +544,6 @@ export async function paintCanvasLayersToCanvas(
   const effectiveBackdrop = resolveEffectiveTextBackdrop(textLayers);
   let backdropDimDrawn = false;
 
-  const projectWidth = Math.max(
-    1,
-    scene.metadata.canvasWidth || canvas.width || 1920,
-  );
-  const projectHeight = Math.max(
-    1,
-    scene.metadata.canvasHeight || canvas.height || 1080,
-  );
   const canvasScaleX = canvas.width > 0 ? canvas.width / projectWidth : 1;
   const canvasScaleY = canvas.height > 0 ? canvas.height / projectHeight : 1;
 
@@ -583,6 +602,29 @@ export async function paintCanvasLayersToCanvas(
     }
 
     if (layer.layerType === "text") {
+      const kineticSnapshots = kineticSnapshotsByLayerId.get(layer.layerId);
+      if (kineticSnapshots) {
+        for (const snap of kineticSnapshots) {
+          const asset = browserKineticAssets.get(snap.cacheKey);
+          if (!asset) continue;
+          const bitmap = getBrowserTextBitmap(asset);
+          if (!bitmap) continue;
+          const w = (snap.widthPx / projectWidth) * projectWidth * snap.transform.scaleX;
+          const h = (snap.heightPx / projectHeight) * projectHeight * snap.transform.scaleY;
+          const x = snap.transform.translateX * projectWidth - w / 2;
+          const y = snap.transform.translateY * projectHeight - h / 2;
+          ctx.save();
+          ctx.globalAlpha = layer.opacity * snap.opacity;
+          ctx.translate(x + w / 2, y + h / 2);
+          ctx.rotate((snap.transform.rotateDeg * Math.PI) / 180);
+          if (snap.blurRadiusPx > 0.25) ctx.filter = `blur(${snap.blurRadiusPx}px)`;
+          ctx.drawImage(bitmap.source, -w / 2, -h / 2, w, h);
+          ctx.restore();
+        }
+        diagnostics.submittedLayerIds.push(layer.layerId);
+        diagnostics.cacheByLayerId[layer.layerId] = kineticSnapshots.every((snap) => snap.cacheStatus === "hit") ? "hit" : "miss";
+        continue;
+      }
       const asset = textResultsByLayerId.get(layer.layerId);
       if (!asset) continue;
       const bitmap = getBrowserTextBitmap(asset);
@@ -606,35 +648,43 @@ export async function paintCanvasLayersToCanvas(
       // bleedX/bleedY here, which would double-count the offset (CLY-BUG-006).
       const posX = isAbsolute ? asset.x : layer.x;
       const posY = isAbsolute ? asset.y : layer.y;
+      const assetWidth = asset.width / (asset.rasterScale ?? 1);
+      const assetHeight = asset.height / (asset.rasterScale ?? 1);
       const isRichText = Boolean(layer.textRuns && layer.textRuns.length > 0);
       const centerX = isAbsolute
         ? isRichText
           ? layer.x + layer.width / 2
-          : posX + asset.width / 2
+          : posX + assetWidth / 2
         : layer.x + layer.width / 2;
       const centerY = isAbsolute
         ? isRichText
           ? layer.y + layer.height / 2
-          : posY + asset.height / 2
+          : posY + assetHeight / 2
         : layer.y + layer.height / 2;
       const isTemplate =
-        layer.clipKind === "text-template" || Boolean((layer as any).templateId);
+        !layer.captionCue &&
+        (layer.clipKind === "text-template" || Boolean(layer.templateId));
+      const isCaption = Boolean(layer.captionCue);
       const isContentBoundedTemplate =
         isTemplate && !asset.bleedX && !asset.bleedY;
       const baseW = isContentBoundedTemplate
-        ? (layer as { baseWidth?: number }).baseWidth || asset.width
+        ? (layer as { baseWidth?: number }).baseWidth || assetWidth
         : isRichText
-          ? asset.width
+          ? assetWidth
         : (layer as { baseWidth?: number }).baseWidth ?? layer.width;
       const baseH = isContentBoundedTemplate
-        ? (layer as { baseHeight?: number }).baseHeight || asset.height
+        ? (layer as { baseHeight?: number }).baseHeight || assetHeight
         : isRichText
-          ? asset.height
+          ? assetHeight
         : (layer as { baseHeight?: number }).baseHeight ?? layer.height;
       const scaleX = baseW > 0 ? layer.width / baseW : 1;
       const scaleY = baseH > 0 ? layer.height / baseH : 1;
-      const assetX = centerX - (asset.width * scaleX) / 2;
-      const assetY = centerY - (asset.height * scaleY) / 2;
+      const assetX = isCaption && isAbsolute
+        ? layer.x + (asset.bleedX ?? asset.x - layer.x) * scaleX
+        : centerX - (assetWidth * scaleX) / 2;
+      const assetY = isCaption && isAbsolute
+        ? layer.y + (asset.bleedY ?? asset.y - layer.y) * scaleY
+        : centerY - (assetHeight * scaleY) / 2;
       const presentation = resolveTextPresentationGeometry(
         {
           x: layer.x,
@@ -646,8 +696,8 @@ export async function paintCanvasLayersToCanvas(
         {
           x: assetX,
           y: assetY,
-          width: asset.width * scaleX,
-          height: asset.height * scaleY,
+          width: assetWidth * scaleX,
+          height: assetHeight * scaleY,
         },
       );
       ctx.translate(presentation.pivotX, presentation.pivotY);
@@ -841,8 +891,7 @@ export function _clearBrowserTextRasterCache(): void {
   browserTextAssetByLayerId.clear();
   browserTextAssetKeyByLayerId.clear();
   browserTextLayoutKeyByLayerId.clear();
-  browserTextVisualSnapshotsByLayerId.clear();
-  browserTextVisualSnapshotListenersByLayerId.clear();
+  clearTextVisualSnapshots();
 }
 
 /** Exported for testing only. */
@@ -916,6 +965,7 @@ export async function rasterizeCanvasTextWithFallback(
         phase,
         rendererPath: "webview-canvas",
         deferTelemetry: true,
+        rasterScale: 2,
       }),
       usedFallback: false,
     };
@@ -926,6 +976,7 @@ export async function rasterizeCanvasTextWithFallback(
         phase,
         rendererPath: "webview-canvas",
         deferTelemetry: true,
+        rasterScale: 2,
       }),
       usedFallback: true,
       originalError,
@@ -1112,6 +1163,7 @@ function buildNativeTextKeyObject(
   );
 
   return {
+    preserveRasterBounds: layer.preserveRasterBounds,
     layerId: layer.layerId,
     text: resolvePreviewText(layer.text),
     textRuns: layer.textRuns,
@@ -1170,7 +1222,10 @@ function buildNativeTextKeyObject(
     captionCueId: layer.captionCue?.id,
     activeWordIndex: layer.activeWordIndex,
     captionTimeMs: layer.captionTimeMs !== undefined ? Math.round(layer.captionTimeMs / 16.667) * 16.667 : undefined,
-    captionPresetId: layer.captionPreset?.id,
+    // Caption theme fields affect rendered pixels and line layout. The same
+    // preset ID can point to an edited/published revision, so key the resolved
+    // preset payload rather than only its stable catalog identity.
+    captionPreset: getObjectKey(layer.captionPreset),
     stroke: getObjectKey(layer.stroke),
     shadow: getObjectKey(layer.shadow),
     background: getObjectKey(layer.background),
@@ -1754,8 +1809,16 @@ export async function rasterizeTextLayerForNative(
     phase?: TextRenderTracePhase;
     rendererPath?: "native-raster" | "webview-canvas";
     deferTelemetry?: boolean;
+    rasterScale?: number;
+    skipWorker?: boolean;
   } = {},
 ): Promise<NativeTextRasterAsset> {
+  const safeRasterScale =
+    typeof options.rasterScale === "number" &&
+    Number.isFinite(options.rasterScale) &&
+    options.rasterScale > 0
+      ? Math.min(4, Math.max(1, options.rasterScale))
+      : 1;
   // Preserve the authored empty value in project state, but keep the preview
   // geometry valid while the user is clearing or replacing text.
   if (resolvePreviewText(layer.text) !== layer.text) {
@@ -1810,19 +1873,22 @@ export async function rasterizeTextLayerForNative(
       // render loop for 1000ms if a font is loading; use a bounded budget (25ms)
       // and fall back to browser font so playback continues smoothly at 60fps.
       const fontWaitBudgetMs = options.phase === "visible-playback" ? 25 : 750;
-      const fontsReadyBudgetMs =
-        options.phase === "visible-playback" ? 15 : 250;
       try {
         const loadResult = await boundedPreviewWait(
           getFontLoader().ensureFont(fontDescriptor),
           fontWaitBudgetMs,
           `font "${fontDescriptor.family}"`,
         );
-        if (typeof document !== "undefined" && document.fonts) {
+        // The loader already waits for the requested face. Avoid waiting for
+        // unrelated document fonts before painting a caption.
+        if (!loadResult?.loaded && typeof document !== "undefined" && document.fonts) {
+          const style = fontDescriptor.style ?? "normal";
+          const weight = fontDescriptor.weight ?? 400;
+          const canonicalFamily = resolveCanonicalFamily(fontDescriptor.family);
           await boundedPreviewWait(
-            document.fonts.ready,
-            fontsReadyBudgetMs,
-            "document.fonts.ready",
+            document.fonts.load(`${style} ${weight} 16px "${canonicalFamily}"`),
+            fontWaitBudgetMs,
+            `document.fonts.load(${canonicalFamily}, ${weight})`,
           );
         }
         if (!loadResult?.loaded && !getFontLoader().isLoaded(fontDescriptor)) {
@@ -1868,15 +1934,19 @@ export async function rasterizeTextLayerForNative(
   // getImageData) happens in the Worker, not on this thread. This is the
   // browser canvas path; the Tauri/native path already routes through
   // NativeRasterBridge.getTextRaster → TemplateRasterizerWorkerClient.
-  if (layer.templateId || layer.clipKind === "text-template") {
-    const rasterKey = buildNativeTextRasterKey(layer);
-    const workerClient = getTemplateWorkerClient();
+  if (
+    !layer.captionCue &&
+    (layer.templateId || layer.clipKind === "text-template")
+  ) {
+    const rasterKey = `${buildNativeTextRasterKey(layer)}:rs${safeRasterScale}`;
+    const workerClient = options.skipWorker ? null : getTemplateWorkerClient();
     if (workerClient) {
       try {
         return await workerClient.rasterize(
           layer,
           rasterKey,
           options.phase ?? "visible-playback",
+          safeRasterScale,
         );
       } catch (err) {
         console.warn(
@@ -1896,8 +1966,8 @@ export async function rasterizeTextLayerForNative(
     layer.textDecoration !== "underline" &&
     (layer.styleDefinition as any)?.scene?.effectLayers
   ) {
-    const rasterKey = buildNativeTextRasterKey(layer);
-    const workerClient = getTemplateWorkerClient();
+    const rasterKey = `${buildNativeTextRasterKey(layer)}:rs${safeRasterScale}`;
+    const workerClient = options.skipWorker ? null : getTemplateWorkerClient();
     if (workerClient) {
       try {
         const effectDef = layer.styleDefinition as any;
@@ -1947,6 +2017,7 @@ export async function rasterizeTextLayerForNative(
           evalHeight,
           rasterKey,
           options.phase ?? "visible-playback",
+          safeRasterScale,
         );
       } catch (err) {
         console.warn(
@@ -1959,14 +2030,15 @@ export async function rasterizeTextLayerForNative(
 
   // ── Caption fast-path: delegate to OffscreenCanvas Worker ─────────────────
   if (layer.captionCue) {
-    const rasterKey = buildNativeTextRasterKey(layer);
-    const workerClient = getTemplateWorkerClient();
+    const rasterKey = `${buildNativeTextRasterKey(layer)}:rs${safeRasterScale}`;
+    const workerClient = options.skipWorker ? null : getTemplateWorkerClient();
     if (workerClient) {
       try {
         return await workerClient.rasterizeCaption(
           layer,
           rasterKey,
           options.phase ?? "visible-playback",
+          safeRasterScale,
         );
       } catch (err) {
         if (err instanceof ExportFontResolutionError) throw err;
@@ -1983,25 +2055,34 @@ export async function rasterizeTextLayerForNative(
     const fullCanvasWidth = Math.max(1, Math.round(layer.baseWidth ?? layer.width ?? 1920));
     const fullCanvasHeight = Math.max(1, Math.round(layer.baseHeight ?? layer.height ?? 1080));
 
-    const fullCanvas = createCanvas(fullCanvasWidth, fullCanvasHeight);
+    const effectiveScale = Math.max(1, Math.min(safeRasterScale, 8192 / Math.max(fullCanvasWidth, fullCanvasHeight)));
+    const fullCanvas = createCanvas(
+      Math.round(fullCanvasWidth * effectiveScale),
+      Math.round(fullCanvasHeight * effectiveScale),
+    );
     const fullCtx = get2DContext(fullCanvas, { alpha: true });
     if (!fullCtx) throw new Error("Unable to create a 2D context for caption rasterization");
 
+    fullCtx.setTransform(effectiveScale, 0, 0, effectiveScale, 0, 0);
     fullCtx.clearRect(0, 0, fullCanvasWidth, fullCanvasHeight);
     const rasterStartedAt = performance.now();
-    const result = renderCaptionToCanvas(fullCtx, {
+    const result = renderEditorCaption(fullCtx, {
       cue,
       activeWordIndex: layer.activeWordIndex ?? -1,
       preset,
       canvasWidth: fullCanvasWidth,
       canvasHeight: fullCanvasHeight,
+      // This raster canvas is local to the clip's selection box. The 0.85
+      // default is a full-frame subtitle anchor and pushes pixels below the
+      // clip-local box when used here.
+      positionYRatio: 0.5,
       timeMs: layer.captionTimeMs,
     });
     const rasterMs = performance.now() - rasterStartedAt;
 
     const bounds = result.bounds;
-    const croppedWidth = Math.max(1, bounds.width);
-    const croppedHeight = Math.max(1, bounds.height);
+    const croppedWidth = Math.max(1, Math.round(bounds.width * effectiveScale));
+    const croppedHeight = Math.max(1, Math.round(bounds.height * effectiveScale));
 
     const croppedCanvas = createCanvas(croppedWidth, croppedHeight);
     const croppedCtx = get2DContext(croppedCanvas, { alpha: true });
@@ -2010,8 +2091,8 @@ export async function rasterizeTextLayerForNative(
     const readbackStartedAt = performance.now();
     croppedCtx.drawImage(
       fullCanvas,
-      bounds.x,
-      bounds.y,
+      Math.round(bounds.x * effectiveScale),
+      Math.round(bounds.y * effectiveScale),
       croppedWidth,
       croppedHeight,
       0,
@@ -2039,26 +2120,36 @@ export async function rasterizeTextLayerForNative(
       rgba,
       width: croppedWidth,
       height: croppedHeight,
-      x: bounds.x,
-      y: bounds.y,
+      rasterScale: effectiveScale,
+      x: layer.x + bounds.x,
+      y: layer.y + bounds.y,
+      bleedX: bounds.x,
+      bleedY: bounds.y,
       rotation: layer.rotation,
       opacity: layer.opacity,
       zIndex: layer.zIndex,
       blendMode: layer.blendMode,
       isText: true,
       isFallbackFont,
+      fontResolved: !isFallbackFont,
       positionMode: "absolute",
     };
   }
 
-  const canvas = createCanvas(width, height);
+  const effectiveScale = Math.max(
+    1,
+    Math.min(safeRasterScale, 8192 / Math.max(1, width, height)),
+  );
+  const scaledWidth = Math.max(1, Math.round(width * effectiveScale));
+  const scaledHeight = Math.max(1, Math.round(height * effectiveScale));
+  const canvas = createCanvas(scaledWidth, scaledHeight);
   const ctx = get2DContext(canvas, { alpha: true });
   if (!ctx)
     throw new Error(
       "Unable to create a 2D context for native text rasterization",
     );
 
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.setTransform(effectiveScale, 0, 0, effectiveScale, 0, 0);
   ctx.clearRect(0, 0, width, height);
   const rasterLayer =
     baseWidth === layer.width && baseHeight === layer.height
@@ -2077,15 +2168,19 @@ export async function rasterizeTextLayerForNative(
   // template frames. Uint8ClampedArray is accepted directly by createImageData
   // (browser canvas path) and converted to number[] only at the Tauri IPC
   // boundary where the JSON serializer actually requires it.
-  const rgba = ctx.getImageData(0, 0, width, height).data;
+  const rgba = ctx.getImageData(0, 0, scaledWidth, scaledHeight).data;
   const readbackMs = performance.now() - readbackStartedAt;
   const cropKey = getTemplateCropCacheKey(layer);
-  const effectiveCropKey =
-    cropKey && layer.templateAnimated
-      ? `${cropKey}:t${Math.round((layer.time ?? 0) * 30)}`
+  const baseCropKey =
+    cropKey && effectiveScale !== 1
+      ? `${cropKey}:rs${effectiveScale.toFixed(3)}`
       : cropKey;
+  const effectiveCropKey =
+    baseCropKey && layer.templateAnimated
+      ? `${baseCropKey}:t${Math.round((layer.time ?? 0) * 30)}`
+      : baseCropKey;
   const croppedTemplate = effectiveCropKey
-    ? cropTemplateAsset(rgba, width, height, effectiveCropKey)
+    ? cropTemplateAsset(rgba, scaledWidth, scaledHeight, effectiveCropKey)
     : null;
   const hasActiveMotionPhase =
     layer.motionInProgress !== undefined ||
@@ -2094,13 +2189,14 @@ export async function rasterizeTextLayerForNative(
   const croppedPlainText =
     !croppedTemplate &&
     !hasActiveMotionPhase &&
+    !layer.preserveRasterBounds &&
     getTextRenderKind(layer) === "plain" &&
     !layer.background &&
     !(layer as { backgroundColor?: string }).backgroundColor
-      ? cropTransparentBounds(rgba, width, height)
+      ? cropTransparentBounds(rgba, scaledWidth, scaledHeight)
       : null;
   const croppedAsset = croppedTemplate ?? croppedPlainText;
-  const cacheKey = buildNativeTextRasterKey(layer);
+  const cacheKey = `${buildNativeTextRasterKey(layer)}:rs${effectiveScale}`;
   const totalMs = performance.now() - totalStartedAt;
   emitTextAnimationTelemetry(layer, {
     rasterPhase: options.phase ?? "visible-playback",
@@ -2119,7 +2215,7 @@ export async function rasterizeTextLayerForNative(
       (options.rendererPath ?? "native-raster") === "webview-canvas"
         ? readbackMs
         : 0,
-    outputPixels: width * height,
+    outputPixels: scaledWidth * scaledHeight,
     totalMs,
     operation:
       layer.animationOperation ??
@@ -2141,10 +2237,10 @@ export async function rasterizeTextLayerForNative(
   }
 
   const resolvedX = croppedAsset
-    ? layer.x + originOffsetX - bleedX + croppedAsset.offsetX
+    ? layer.x + originOffsetX - bleedX + croppedAsset.offsetX / effectiveScale
     : layer.x + originOffsetX - bleedX;
   const resolvedY = croppedAsset
-    ? layer.y + originOffsetY - bleedY + croppedAsset.offsetY
+    ? layer.y + originOffsetY - bleedY + croppedAsset.offsetY / effectiveScale
     : layer.y + originOffsetY - bleedY;
   const resolvedBleedX = resolvedX - layer.x;
   const resolvedBleedY = resolvedY - layer.y;
@@ -2152,8 +2248,8 @@ export async function rasterizeTextLayerForNative(
     baseWidth > (layer.baseWidth ?? layer.width) ||
     baseHeight > (layer.baseHeight ?? layer.height);
   const outputRgba = croppedAsset?.rgba ?? rgba;
-  const outputWidth = croppedAsset?.width ?? width;
-  const outputHeight = croppedAsset?.height ?? height;
+  const outputWidth = croppedAsset?.width ?? scaledWidth;
+  const outputHeight = croppedAsset?.height ?? scaledHeight;
 
   return {
     layerId: layer.layerId,
@@ -2161,6 +2257,7 @@ export async function rasterizeTextLayerForNative(
     rgba: outputRgba,
     width: outputWidth,
     height: outputHeight,
+    rasterScale: effectiveScale,
     x: resolvedX,
     y: resolvedY,
     rotation: layer.rotation,
@@ -2168,6 +2265,7 @@ export async function rasterizeTextLayerForNative(
     zIndex: layer.zIndex,
     blendMode: layer.blendMode,
     isText: true,
+    fontResolved: !isFallbackFont,
     ...(isFallbackFont ? { isFallbackFont: true } : {}),
     ...(croppedAsset || expandedLayout
       ? { positionMode: "absolute" as const }
@@ -2185,7 +2283,8 @@ export async function rasterizeTextLayerForNative(
 
 function getTextRenderKind(
   layer: EvaluatedTextLayer,
-): "template" | "effect" | "bubble" | "plain" {
+): "template" | "effect" | "bubble" | "plain" | "caption" {
+  if (layer.captionCue) return "caption";
   if (layer.templateId || layer.clipKind === "text-template") return "template";
   if (layer.styleId) return "effect";
   if (layer.background?.bubblePresetId || (layer as any).bubblePresetId)

@@ -39,11 +39,13 @@ import { FloatingWidget } from "@/components/ui/FloatingWidget";
 import { ScreenRecordingPreviewModal } from "@/components/ui/ScreenRecordingPreviewModal";
 import { useAutoUpdater } from "@/hooks/useAutoUpdater";
 import { Toaster } from "sonner";
+import { dlog } from "@/lib/devLog";
 import { ProjectLoadingModal } from "./components/ui/modals/ProjectLoadingModal";
 import { TransferPanel } from "./components/ui/TransferPanel";
 import { useSettingsStore } from "@/store/settingsStore";
 import { importMediaPaths, getMediaType } from "@/hooks/useMediaImport";
 import { installNativeDiagnostics } from "@/core/runtime/nativeDiagnostics";
+import { toProjectHydrationPayload } from "@/core/runtime/projectHydrationPayload";
 import { getPreviewInteractionCoordinator } from "@/core/interactions";
 import { warmBackgroundWorkersAndCachesAtIdle } from "@/services/idleWarmup";
 import {
@@ -60,9 +62,21 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "@/i18n";
 
+declare const __CLYPRA_BUILD_GIT_SHA__: string;
+declare const __CLYPRA_BUILD_DIRTY__: boolean;
+
 // const isExternalOrDataUrl = (value: string) => value.startsWith("data:") || value.startsWith("http") || value.startsWith("asset://");
 
 const App = () => {
+  useEffect(() => {
+    if (typeof __DEVLOG__ === "undefined" || !__DEVLOG__) return;
+    dlog.info("general", "build.identity", {
+      gitSha: __CLYPRA_BUILD_GIT_SHA__,
+      dirty: __CLYPRA_BUILD_DIRTY__,
+      frontendOrigin: window.location.origin,
+    });
+  }, []);
+
   const { project, createProject, loadProject, setRecentProjects } =
     useProjectStore();
   const [isLoading, setIsLoading] = useState(true);
@@ -851,15 +865,7 @@ const App = () => {
       );
 
       const t0Hydrate = performance.now();
-      await loadProject(project, {
-        mediaAssets: normalized.mediaAssets,
-        tracks: normalized.tracks,
-        clips: normalized.clips,
-        transitions: normalized.transitions,
-        gaps: normalized.gaps,
-        markers: normalized.markers,
-        mainVideoTrackId: normalized.mainVideoTrackId,
-      });
+      await loadProject(project, toProjectHydrationPayload(normalized));
       const t1Hydrate = performance.now();
       void recordColdStartSpan(
         "s2_store_hydrate",
@@ -1107,13 +1113,16 @@ const App = () => {
 
       // Hydrate project store (sets active project)
       await loadProject(project, {
-        tracks,
-        clips,
-        transitions,
-        gaps: gaps ?? [],
-        markers: markers ?? [],
-        mediaAssets,
-        mainVideoTrackId,
+        ...toProjectHydrationPayload({
+          tracks,
+          clips,
+          transitions,
+          gaps: gaps ?? [],
+          markers,
+          mediaAssets,
+          captionTracks: pendingRecovery.captionTracks,
+          mainVideoTrackId,
+        }),
         // BUG-CRD-001 fix: The IndexedDB crash-recovery snapshot already
         // incorporates all OPFS delta patches that existed at snapshot time.
         // Replaying those patches again would duplicate every clip/track that

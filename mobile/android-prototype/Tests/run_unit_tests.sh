@@ -26,11 +26,14 @@ java -cp "$CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
   "$SCRIPT_DIR/JsonObjectStub.kt" \
   "$SCRIPT_DIR/CatalogItemStub.kt" \
   "$APP_JAVA/model/ProjectModels.kt" \
+  "$APP_JAVA/model/TemplateRendererCompatibility.kt" \
   "$APP_JAVA/logic/ProjectQueryLogic.kt" \
   "$APP_JAVA/logic/StorageMetricsLogic.kt" \
   "$APP_JAVA/model/SubtitleTools.kt" \
   "$APP_JAVA/ui/editor/TimelineRules.kt" \
   "$APP_JAVA/engine/ExportPreflight.kt" \
+  "$APP_JAVA/engine/KineticChoreographyRuntime.kt" \
+  "$APP_JAVA/engine/ClymatteFileReader.kt" \
   "$APP_JAVA/persistence/DiagnosticsExporter.kt" \
   "$SCRIPT_DIR/UnitTests.kt"
 java -cp "$OUT_JAR:$STDLIB_JAR" com.clypra.mobile.prototype.tests.UnitTestsKt

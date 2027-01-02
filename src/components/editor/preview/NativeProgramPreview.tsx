@@ -45,6 +45,7 @@ import {
 } from "@/hooks/usePlaybackClock";
 import { useProjectStore } from "@/store/projectStore";
 import { useTimelineStore } from "@/store/timelineStore";
+import { useCaptionKineticPreviewStore } from "@/store/captionKineticPreviewStore";
 import { useUIStore } from "@/store/uiStore";
 import { useSettingsStore } from "@/store/settingsStore";
 import {
@@ -69,6 +70,7 @@ import {
   beginOrUpdateDragPreview,
   createDragPreviewSessionState,
   endDragPreview,
+  resolveDragPreviewCaptionTracks,
   resolveDragPreviewRenderClips,
 } from "./dragPreviewGeometry";
 import {
@@ -153,6 +155,7 @@ import {
   type CompositionMetricSample,
 } from "@/core/perf/compositionMetrics";
 import { shouldUseNativeFrameRequest } from "./nativeVideoPreview";
+import { resolveDrawableTextSources } from "@/core/render/textRenderSourcePolicy";
 
 import type { SmartOverlayClip } from "@/types/smartOverlay";
 import { paintCanvasLayersToCanvas } from "./nativeTextPreview";
@@ -254,8 +257,12 @@ export const NativeProgramPreview: React.FC = () => {
   const mediaAssets = useProjectStore((s) => s.mediaAssets);
   const tracks = useTimelineStore((s) => s.tracks);
   const clips = useTimelineStore((s) => s.clips);
+  const captionTracks = useTimelineStore((s) => s.captionTracks);
   const transitions = useTimelineStore((s) => s.transitions);
-  const epoch = useTimelineStore((s) => s.epoch);
+  const timelineEpoch = useTimelineStore((s) => s.epoch);
+  const captionPreview = useCaptionKineticPreviewStore();
+  const activeCaptionPreview = captionPreview.baseTracks === captionTracks ? captionPreview : null;
+  const epoch = activeCaptionPreview?.tracks ? -(activeCaptionPreview.revision + 1) : timelineEpoch;
   const clearSelection = useUIStore((s) => s.clearSelection);
   const selectedClipIds = useUIStore((s) => s.selectedClipIds);
   const selectedTransitionId = useUIStore((s) => s.selectedTransitionId);
@@ -526,6 +533,7 @@ export const NativeProgramPreview: React.FC = () => {
   volumeRef.current = volume;
 
   const renderStateRef = useRef({
+    captionTracks,
     clips,
     tracks,
     transitions,
@@ -571,7 +579,8 @@ export const NativeProgramPreview: React.FC = () => {
   useEffect(() => {
     wakeNativeRenderLoopRef.current?.();
   }, [compareWipeEnabled, compareWipePosition]);
-  renderStateRef.current.clips = clips;
+  renderStateRef.current.captionTracks = activeCaptionPreview?.tracks ?? captionTracks;
+  renderStateRef.current.clips = activeCaptionPreview?.clips ?? clips;
   renderStateRef.current.tracks = tracks;
   renderStateRef.current.transitions = transitions;
   renderStateRef.current.mediaAssets = mediaAssets;
@@ -585,7 +594,8 @@ export const NativeProgramPreview: React.FC = () => {
   // the RAF loop. Zustand only triggers a React render when the relevant slices change,
   // so this runs at most once per actual timeline/effects change, not 60× per second.
   renderStateRef.current.sceneVersions = {
-    clipVersion: computeClipVersion(clips, transitions),
+    clipVersion: computeClipVersion(activeCaptionPreview?.clips ?? clips, transitions) +
+      (activeCaptionPreview?.tracks ? `:caption-preview:${activeCaptionPreview.revision}` : ""),
     assetsVersion: computeAssetsVersion(mediaAssets),
     effectsStoreVersion: computeEffectsStoreVersion(
       useEffectsStore.getState().definitions,
@@ -1042,6 +1052,7 @@ export const NativeProgramPreview: React.FC = () => {
             );
             try {
               const out = await exportVideo({
+                captionTracks: tState.captionTracks,
                 clips: tState.clips,
                 tracks: tState.tracks,
                 transitions: tState.transitions,
@@ -2272,12 +2283,16 @@ export const NativeProgramPreview: React.FC = () => {
           state.tracks,
           state.mediaAssets,
           state.project,
+          resolveDragPreviewCaptionTracks(
+            dragPreviewState, state.clips, state.captionTracks,
+            state.project?.canvasWidth ?? 1920, state.project?.canvasHeight ?? 1080,
+          ),
           state.epoch,
           state.transitions,
           renderSceneVersions,
         );
-        const textLayers = scene.visualLayers.filter(
-          (layer) => layer.layerType === "text",
+        const textLayers = resolveDrawableTextSources(scene, "native-preview").map(
+          (route) => route.layer,
         );
         const videoLayers = scene.visualLayers.filter(
           (layer) => layer.layerType === "media" && layer.clipKind === "video",
@@ -2600,9 +2615,9 @@ export const NativeProgramPreview: React.FC = () => {
             "preview",
           );
         }
-        const sceneTextLayers = scene.visualLayers.filter(
-          (layer) => layer.layerType === "text",
-        );
+        const sceneTextLayers = resolveDrawableTextSources(scene, "native-preview")
+          .filter((route) => route.source !== "kinetic-beat")
+          .map((route) => route.layer);
         const missingTextSignature = sceneTextLayers
           .map((layer) => `${layer.layerId}|${layer.text}`)
           .join("\u001f");

@@ -25,6 +25,7 @@ import type {
   TextClip,
   TransitionTimelineItem,
 } from "@/types";
+import { initialKineticCaptionTransform } from "@/core/captions/kineticCaptionTransform";
 import {
   resolveWorldTransform,
   type LocalTransform,
@@ -50,11 +51,11 @@ import {
   resolveConform,
   resolveTextTemplateArtifact,
   CaptionEngine,
-  getCaptionPreset,
   type CaptionCue,
   type CaptionWord,
   type CaptionPresetDefinition,
 } from "@clypra-studio/engine";
+import { resolveCaptionAppearance } from "@/features/subtitles/resolveCaptionAppearance";
 import { resolveCanonicalFamily } from "@/core/fonts/fontRegistry";
 import { applyTextTransform } from "@/lib/text/textClip";
 
@@ -92,6 +93,66 @@ import {
   isBehindSubjectEffectivelyActive,
   resolveSubjectMatteSource,
 } from "@/core/render/subjectMatteLayering";
+import {
+  fromTextClipWords,
+  toEngineCaptionWords,
+  type CanonicalWordTiming,
+} from "@/core/text/wordTimingTicks";
+import { TICKS_PER_SECOND, type CaptionTrack } from "@/types/captions";
+import { captionGroupForClip, resolveCaptionRenderClip } from "@/core/captions/captionOwnership";
+
+/**
+ * Caption text edits must update the timed word payload used by caption
+ * presets as well as the plain text layer. Keep word timing where possible;
+ * when the edited text changes its word count, spread the new words across
+ * the previous cue window (or the clip duration when no timings exist).
+ */
+function resolveCaptionWordsForText(
+  text: string,
+  words: readonly CanonicalWordTiming[],
+  durationSeconds: number,
+): CanonicalWordTiming[] {
+  const editedWords = text.trim().split(/\s+/u).filter(Boolean);
+  if (editedWords.length === 0) return [];
+
+  const currentWords = words.map((word) => word.text.trim()).filter(Boolean);
+  if (
+    editedWords.length === currentWords.length &&
+    editedWords.every((word, index) => word === currentWords[index])
+  ) {
+    return [...words];
+  }
+
+  if (editedWords.length === words.length) {
+    return words.map((word, index) => ({ ...word, text: editedWords[index] }));
+  }
+
+  const startTicks = words.length > 0
+    ? Math.min(...words.map((word) => word.startTicks))
+    : 0;
+  const latestEndTicks = words.length > 0
+    ? Math.max(...words.map((word) => word.endTicks))
+    : 0;
+  const durationTicks = Math.max(0, Math.round(durationSeconds * TICKS_PER_SECOND));
+  const endTicks = latestEndTicks > startTicks ? latestEndTicks : Math.max(startTicks, durationTicks);
+  const windowTicks = Math.max(editedWords.length, endTicks - startTicks);
+  const totalWeight = editedWords.reduce((sum, word) => sum + Math.max(1, word.length), 0);
+  let elapsedWeight = 0;
+
+  return editedWords.map((word, index) => {
+    const wordStart = startTicks + Math.round((elapsedWeight / totalWeight) * windowTicks);
+    elapsedWeight += Math.max(1, word.length);
+    const wordEnd = index === editedWords.length - 1
+      ? endTicks
+      : startTicks + Math.round((elapsedWeight / totalWeight) * windowTicks);
+    return {
+      id: words[index]?.id ?? `edited_${index}`,
+      text: word,
+      startTicks: wordStart,
+      endTicks: Math.max(wordStart, wordEnd),
+    };
+  });
+}
 
 /**
  * Module-level reusable scratch buffers for zero-allocation interval-tree queries.
@@ -119,6 +180,7 @@ export function evaluateTimelineScene(
   tracks: Track[],
   assets: MediaAsset[],
   project: Project | null,
+  captionTracks: CaptionTrack[],
   transitions: TransitionTimelineItem[] = [],
   prebuiltTree?: TimelineIntervalTree<CompositorClip> | null,
   prebuiltCompositorClips?: CompositorClip[] | null,
@@ -488,7 +550,10 @@ export function evaluateTimelineScene(
     const isTextClip = clip.kind === "text" || clip.kind === "text-template";
 
     if (isTextClip) {
-      const textClip = clip as unknown as TextClip;
+      const sourceText = clip as unknown as TextClip;
+      const owningCaptionGroup = captionGroupForClip(sourceText, captionTracks);
+      if (owningCaptionGroup?.convertedToText) continue;
+      const textClip = resolveCaptionRenderClip(sourceText, captionTracks, project?.transcripts, clips);
       const templateArtifact =
         clip.kind === "text-template"
           ? resolveTextTemplateArtifact((clip as any).templateSnapshot)
@@ -610,16 +675,12 @@ export function evaluateTimelineScene(
       let captionTimeMs: number | undefined;
 
       if (textClip.textRole === "caption" || textClip.words?.length || textClip.presetId) {
-        const rawWords: CaptionWord[] = (textClip.words ?? []).map((w, idx) => {
-          const wStart = (w as any).start ?? (w as any).startMs ?? 0;
-          const wEnd = (w as any).end ?? (w as any).endMs ?? 0;
-          return {
-            id: (w as any).id ?? `w_${idx}`,
-            text: (w as any).text ?? (w as any).word ?? "",
-            startMs: Math.round(typeof wStart === "number" && wStart < 1000 ? wStart * 1000 : wStart),
-            endMs: Math.round(typeof wEnd === "number" && wEnd < 1000 ? wEnd * 1000 : wEnd),
-          };
-        });
+        const canonicalWords = resolveCaptionWordsForText(
+          textClip.text ?? "",
+          fromTextClipWords(textClip.words ?? []),
+          clip.duration,
+        );
+        const rawWords: CaptionWord[] = toEngineCaptionWords(canonicalWords);
 
         captionCue = {
           id: `cue_${clip.id}`,
@@ -632,7 +693,7 @@ export function evaluateTimelineScene(
         const localTimeMs = Math.round(Math.max(0, evalTime - clip.startTime) * 1000);
         captionTimeMs = localTimeMs;
         activeWordIndex = CaptionEngine.resolveActiveWordIndex(captionCue, localTimeMs);
-        captionPreset = getCaptionPreset(textClip.captionPreset ?? textClip.presetId);
+        captionPreset = resolveCaptionAppearance(textClip, evalColor, evalFontSize);
       }
 
       // ── Per-glyph motion animation progress ────────────────────────────────
@@ -722,6 +783,8 @@ export function evaluateTimelineScene(
             : animationState.operation,
         animationType: animationState.animationType,
         textRole: textClip.textRole,
+        convertedKinetic: textClip.convertedKinetic,
+        convertedKineticBounds: textClip.convertedKineticBounds,
         maxWidth: textClip.maxWidth,
         baseWidth: (textClip as any).baseWidth ?? evalW,
         baseHeight: (textClip as any).baseHeight ?? evalH,
@@ -785,6 +848,14 @@ export function evaluateTimelineScene(
         lineHeight: evalLineHeight,
         letterSpacing: evalLetterSpacing,
         captionCue,
+        captionGroupId: textClip.textRole === "caption" && !textClip.captionDetached
+          ? captionGroupForClip(textClip, captionTracks)?.id ?? textClip.captionGroupId
+          : textClip.captionGroupId,
+        captionGroupTransform: owningCaptionGroup
+          ? owningCaptionGroup.transform ?? initialKineticCaptionTransform(
+              owningCaptionGroup, sourceText, project?.canvasWidth ?? 1920, project?.canvasHeight ?? 1080,
+            )
+          : undefined,
         activeWordIndex,
         captionPreset,
         captionTimeMs,
@@ -802,6 +873,13 @@ export function evaluateTimelineScene(
         templateRevisionId: textClip.templateRevisionId,
         templateContentHash: textClip.templateContentHash,
         templateSnapshot: textClip.templateSnapshot,
+        ...((textClip.textRole === "caption" && !textClip.captionDetached
+          ? captionGroupForClip(textClip, captionTracks)?.resolvedChoreography
+          : textClip.resolvedChoreography)
+          ? { resolvedChoreography: textClip.textRole === "caption" && !textClip.captionDetached
+              ? captionGroupForClip(textClip, captionTracks)?.resolvedChoreography
+              : textClip.resolvedChoreography }
+          : {}),
         templateControlValues: textClip.templateControlValues,
         templateDependencySnapshot: textClip.templateDependencySnapshot,
         templateDependencies: textClip.templateDependencies,
@@ -1325,6 +1403,18 @@ export function evaluateTimelineScene(
       (transition): transition is EvaluatedTransition => transition !== null,
     );
 
+  // A track group owns one drawable block. Legacy caption bars may coexist
+  // with a newer group projection until projection rebuild; retain one proxy
+  // for that group so overlapping representations cannot paint duplicate text.
+  const seenCaptionGroups = new Set<string>();
+  const singleSourceLayers = visualLayers.filter((layer) => {
+    if (layer.layerType !== "text" || layer.textRole !== "caption" || !layer.captionGroupId) return true;
+    if (seenCaptionGroups.has(layer.captionGroupId)) return false;
+    seenCaptionGroups.add(layer.captionGroupId);
+    return true;
+  });
+  visualLayers.splice(0, visualLayers.length, ...singleSourceLayers);
+
   // ─── 6. Metadata ──────────────────────────────────────────────────────────
 
   const activeMediaHash = visualLayers
@@ -1706,6 +1796,7 @@ export function evaluateTimelineSceneCached(
   tracks: Track[],
   assets: MediaAsset[],
   project: Project | null,
+  captionTracks: CaptionTrack[],
   epoch: number = 0,
   transitions: TransitionTimelineItem[] = [],
   /** Optional: pass memoized hashes to skip O(n log n) recomputation on every RAF tick. */
@@ -1764,7 +1855,7 @@ export function evaluateTimelineSceneCached(
     clips,
     tracks,
     assets,
-    project,
+    project, captionTracks,
     transitions,
     intervalTree,
     compositorClips,

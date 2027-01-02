@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect } from "react";
 import { useTimelineStore } from "@/store/timelineStore";
+import { useCaptionGenerationStore } from "@/store/captionGenerationStore";
 import { useProjectStore } from "@/store/projectStore";
 import { useHistoryStore } from "@/store/historyStore";
 import { useTransportControls } from "@/hooks/usePlaybackClock";
@@ -20,30 +21,40 @@ import {
   DEFAULT_CAPTION_STYLE,
   secondsToTicks,
   ticksToSeconds,
+  createSyntheticWordTicks,
 } from "@/types/captions";
 import {
   AddCaptionTrackCommand,
-  AddCaptionCueCommand,
   RemoveCaptionCueCommand,
   UpdateCaptionCueCommand,
   BatchUpdateCaptionCuesCommand,
+  UpdateCaptionTrackCommand,
 } from "@/core/history/commands/CaptionCommands";
 import {
   AddClipCommand,
+  DeleteClipCommand,
   BatchAddClipsCommand,
   AddTrackCommand,
   UpdateClipCommand,
 } from "@/core/history/commands";
 import { ApplyCaptionTrackStyleCommand } from "@/core/history/commands/CaptionTrackStyleCommand";
+import { findCaptionMotionStyle, KINETIC_CAPTION_PACK, applyReduceMotionToCaptionStyle } from "@/features/subtitles/kineticCaptions";
+import { applyGeneratedKineticCaptions, createKineticCaptionRun } from "@/features/subtitles/kineticCaptionGroups";
+import { editCaptionTrack } from "@/core/captions/captionBarEdits";
+import { sourceRangeToClipTimeline } from "@/core/timeline/sourceTime";
+import { captionSpeechWords } from "@/features/subtitles/captionSpeechWords";
+import { runKineticDirector, type DirectorIntensity, type DirectorProposal } from "@/features/subtitles/kineticDirector";
 import { TextEffectsApi } from "@/features/text-effects/api/textEffectsApi";
 import { useTemplateStore } from "@/features/text-templates/templateStore";
 import type { TemplateDefinition } from "@/features/text-templates/types";
+import {
+  captionPresetToTextClipPatch,
+  resolveCaptionPreset,
+} from "@/features/subtitles/captionStyles";
 import { toast } from "@/lib/toast";
 import {
   generateSrt,
   generateVtt,
-  generateSrtFromClips,
-  generateVttFromClips,
 } from "@/lib/captions/exportSidecar";
 import { createTextClip } from "@/lib/text/textClip";
 import type { TextClip, Track } from "@/types";
@@ -51,9 +62,10 @@ import type { Transcript, TranscriptWord } from "@/types/captions";
 import { useTranscriptStore } from "@/store/transcriptStore";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { platform } from "@/core/platform";
+import { useI18n } from "@/i18n";
 import type { TypographyState } from "./types";
 import { BUNDLED_FONT_FAMILIES } from "@/core/fonts/bundledFontAssets";
+import { dlog, nextFlowId } from "@/lib/devLog";
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
@@ -83,6 +95,7 @@ export const FONT_OPTIONS = [...BUNDLED_FONT_FAMILIES];
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 
 export function useCaptionsTab() {
+  const { t, t: translate } = useI18n();
   // ── Store subscriptions ────────────────────────────────────────────────────
   const {
     captionTracks,
@@ -136,6 +149,9 @@ export function useCaptionsTab() {
         )
       : clips.filter((c) => (c as any).textRole === "caption")
   ) as TextClip[];
+  const selectedCaptionText = timelineCaptionClips.find((clip) =>
+    selectedClipIds.includes(clip.id),
+  )?.text;
 
   const selectedMediaClips = clips.filter(
     (clip) =>
@@ -146,8 +162,9 @@ export function useCaptionsTab() {
       clip.duration > 0,
   );
 
-  const selectedModel = captionSettings.activeModel || "tiny";
+  const selectedModel = captionSettings.activeModel;
   const isModelDownloaded =
+    !!selectedModel &&
     captionSettings.models[selectedModel]?.status === "downloaded";
 
   const isLoadingTemplates = captionCatalogStatus === "loading";
@@ -157,6 +174,9 @@ export function useCaptionsTab() {
     null,
   );
   const [isApplyingTemplate, setIsApplyingTemplate] = useState(false);
+  const [directorIntensity, setDirectorIntensity] = useState<DirectorIntensity>("balanced");
+  const [directorProposals, setDirectorProposals] = useState<DirectorProposal[]>([]);
+  const [directorMessage, setDirectorMessage] = useState<string | null>(null);
 
   // ── Typography state ───────────────────────────────────────────────────────
   const [typography, setTypography] =
@@ -216,16 +236,12 @@ export function useCaptionsTab() {
 
   // Synchronize selected template ID with loaded cloud templates
   useEffect(() => {
-    if (captionTemplates.length > 0) {
-      if (
-        !selectedTemplateId ||
-        !captionTemplates.some((t) => t.id === selectedTemplateId)
-      ) {
-        setSelectedTemplateId(captionTemplates[0].id);
-        selectStyle(captionTemplates[0].id);
-      }
-    } else {
+    if (
+      selectedTemplateId &&
+      !captionTemplates.some((template) => template.id === selectedTemplateId)
+    ) {
       setSelectedTemplateId(null);
+      selectStyle(null);
     }
   }, [captionTemplates, selectedTemplateId, selectStyle]);
 
@@ -321,6 +337,7 @@ export function useCaptionsTab() {
       templateDefinition: undefined,
       templateSnapshot: undefined,
       captionPreset: undefined,
+      presetId: undefined,
       ...override,
     };
 
@@ -370,6 +387,11 @@ export function useCaptionsTab() {
   };
 
   // ── Template application ───────────────────────────────────────────────────
+
+  const handleClearCaptionTemplateSelection = () => {
+    setSelectedTemplateId(null);
+    selectStyle(null);
+  };
 
   const handleApplyCaptionTemplate = async (template: TemplateDefinition) => {
     setSelectedTemplateId(template.id);
@@ -425,11 +447,15 @@ export function useCaptionsTab() {
 
       // 3. Build comprehensive style patch covering typography, stroke, shadow, background & template
       const isEffect = !!(template as any).isTextEffect || !!fullPayload?.scene;
+      const templatePatch = fullTemplate.patch as Partial<TextClip> | undefined;
+      const captionPreset =
+        templatePatch?.captionPreset ?? resolveCaptionPreset(fullTemplate);
       const patch: Partial<TextClip> = {
-        ...(template.patch || {}),
-        templateId: isEffect ? undefined : template.id,
-        templateDefinition: isEffect ? undefined : fullTemplate,
-        templateSnapshot: isEffect ? undefined : fullPayload || fullTemplate,
+        ...(templatePatch || {}),
+        ...captionPresetToTextClipPatch(captionPreset),
+        templateId: undefined,
+        templateDefinition: undefined,
+        templateSnapshot: undefined,
         styleId: isEffect ? template.id : undefined,
         styleRevisionId: isEffect ? revisionId : undefined,
         styleContentHash: isEffect
@@ -441,6 +467,7 @@ export function useCaptionsTab() {
         styleDefinition: isEffect
           ? (fullPayload ?? (template as any).styleDefinition)
           : undefined,
+        captionPreset,
       };
 
       // Sync plain-text controls to match this template for seamless round-trip editing
@@ -517,6 +544,7 @@ export function useCaptionsTab() {
       templateDefinition: undefined,
       templateSnapshot: undefined,
       captionPreset: undefined,
+      presetId: undefined,
     };
 
     broadcastStyleUpdate(clipPatch, "Customize Caption Typography");
@@ -593,11 +621,17 @@ export function useCaptionsTab() {
         captionTemplates.find((t) => t.id === selectedTemplateId) ||
         captionTemplates[0];
       const isEffect = !!(activeTemplate as any)?.isTextEffect;
+      const activeTemplatePatch = activeTemplate?.patch as
+        | Partial<TextClip>
+        | undefined;
+      const captionPreset = activeTemplate
+        ? activeTemplatePatch?.captionPreset ?? resolveCaptionPreset(activeTemplate)
+        : undefined;
       const t = typography;
 
       // Create native timeline TextClips
       const importTargetClip = selectedMediaClips[0];
-      const newClips: TextClip[] = blocks.map((block) => {
+      const newClips: TextClip[] = blocks.map((block, idx) => {
         const clip = createTextClip({
           trackId: timelineTrackId,
           startTime: block.startTime,
@@ -611,8 +645,9 @@ export function useCaptionsTab() {
           color: t.fillColor,
           position: t.verticalPosition,
           textRole: "caption",
-          templateId: isEffect ? undefined : activeTemplate?.id,
-          templateDefinition: isEffect ? undefined : (activeTemplate as any),
+          captionCueId: newCues[idx]?.id,
+          templateId: undefined,
+          templateDefinition: undefined,
           styleId: isEffect ? activeTemplate?.id : undefined,
           styleRevisionId: isEffect
             ? (activeTemplate as any)?.revisionId
@@ -628,9 +663,7 @@ export function useCaptionsTab() {
             ? (activeTemplate as any)?.styleDefinition ||
               (activeTemplate as any)?.templateData
             : undefined,
-          captionPreset: isEffect
-            ? (activeTemplate as any)?.patch?.captionPreset
-            : undefined,
+          captionPreset,
           stroke: t.hasStroke
             ? { color: t.strokeColor, width: t.strokeWidth }
             : undefined,
@@ -685,21 +718,8 @@ export function useCaptionsTab() {
   // ── Export ─────────────────────────────────────────────────────────────────
 
   const handleExport = (format: "srt" | "vtt") => {
-    const clipsToExport =
-      timelineCaptionClips.length > 0 ? timelineCaptionClips : null;
-    let content = "";
-
-    if (clipsToExport && clipsToExport.length > 0) {
-      content =
-        format === "vtt"
-          ? generateVttFromClips(clipsToExport)
-          : generateSrtFromClips(clipsToExport);
-    } else if (activeTrack && cues.length > 0) {
-      content =
-        format === "vtt" ? generateVtt(activeTrack) : generateSrt(activeTrack);
-    } else {
-      return;
-    }
+    if (!activeTrack || !cues.length) return;
+    const content = format === "vtt" ? generateVtt(activeTrack) : generateSrt(activeTrack);
 
     const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -727,6 +747,20 @@ export function useCaptionsTab() {
       endTicks: secondsToTicks(playheadTime + duration),
       text: "New Caption Text",
       styleVersion: 1,
+      timingSource: "typed",
+    };
+    const nextTrack: CaptionTrack = {
+      ...track,
+      cues: [...track.cues, newCue].sort((a, b) => a.startTicks - b.startTicks),
+      syntheticWordTicksByCueId: {
+        ...track.syntheticWordTicksByCueId,
+        [newCue.id]: createSyntheticWordTicks(
+          newCue.id,
+          newCue.text,
+          newCue.startTicks,
+          newCue.endTicks,
+        ),
+      },
     };
 
     const activeTemplate =
@@ -747,6 +781,7 @@ export function useCaptionsTab() {
       color: t.fillColor,
       position: t.verticalPosition,
       textRole: "caption",
+      captionCueId: newCue.id,
       templateId: isEffect ? undefined : activeTemplate?.id,
       templateDefinition: isEffect ? undefined : (activeTemplate as any),
       styleId: isEffect ? activeTemplate?.id : undefined,
@@ -787,7 +822,7 @@ export function useCaptionsTab() {
     const history = useHistoryStore.getState();
     history.beginTransaction("Add Caption");
     try {
-      history.execute(new AddCaptionCueCommand(track, newCue));
+      history.execute(new UpdateCaptionTrackCommand(track, nextTrack, "Add Typed Caption"));
       history.execute(new AddClipCommand(textClip));
       history.commitTransaction();
     } catch (cueErr) {
@@ -810,18 +845,28 @@ export function useCaptionsTab() {
     progressSetter: (v: string | null) => void,
     activeJobIdSetter: (v: string | null) => void,
     pacingPreset: CaptionPacingPreset,
+    useCustomTypography = false,
+    kineticPresetId: string | null = null,
+    reduceKineticMotion = false,
   ) => {
     const model = captionSettings.activeModel || "tiny";
     const language = captionSettings.language || "auto";
     const t = typography;
 
-    if (
-      !selectedTemplateId ||
-      !captionTemplates.some((template) => template.id === selectedTemplateId)
-    ) {
+    const hasPublishedStyle =
+      !useCustomTypography && !!selectedTemplateId &&
+      captionTemplates.some((template) => template.id === selectedTemplateId);
+    if (!hasPublishedStyle && !useCustomTypography && pacingPreset !== "kinetic") {
       setErrorMsg(
         "Choose a published caption style before generating captions.",
       );
+      return;
+    }
+    const kineticStyle = pacingPreset === "kinetic"
+      ? findCaptionMotionStyle(kineticPresetId)
+      : undefined;
+    if (pacingPreset === "kinetic" && !kineticStyle) {
+      setErrorMsg(translate("captions.generate.reasonSelectKineticStyle"));
       return;
     }
 
@@ -841,11 +886,20 @@ export function useCaptionsTab() {
       return;
     }
 
-    if (platform.isCapacitor()) {
-      setErrorMsg("Local auto-captions are only supported on Clypra Desktop.");
-      return;
-    }
-
+    const generationFlow = nextFlowId();
+    const generationStartedAt = performance.now();
+    dlog.info(
+      "text",
+      "caption.generate.started",
+      {
+        sourceClipCount: selectedMediaClips.length,
+        model,
+        language,
+        pacingPreset,
+        hasPublishedStyle,
+      },
+      generationFlow,
+    );
     setErrorMsg(null);
     progressSetter("Extracting timeline audio & running Whisper…");
 
@@ -867,9 +921,9 @@ export function useCaptionsTab() {
       const captionTrack = activeTrack ?? pendingCaptionTrack;
       const timelineTrackId =
         timelineCaptionTrack?.id ?? `caption-timeline-${Date.now()}`;
-      const activeTemplate =
-        captionTemplates.find((tmpl) => tmpl.id === selectedTemplateId) ||
-        captionTemplates[0];
+      const activeTemplate = hasPublishedStyle
+        ? captionTemplates.find((tmpl) => tmpl.id === selectedTemplateId)
+        : undefined;
       const isEffect = !!(activeTemplate as any)?.isTextEffect;
       const generatedCues: CaptionCue[] = [];
       const generatedTimelineClips: TextClip[] = [];
@@ -880,6 +934,10 @@ export function useCaptionsTab() {
       let lastClipError: string | null = null;
 
       for (const mediaClip of selectedMediaClips) {
+        if (useCaptionGenerationStore.getState().status === "cancelling") {
+          wasCancelled = true;
+          break;
+        }
         const asset = mediaAssets.find(
           (a) => a.id === (mediaClip as any).mediaId,
         );
@@ -918,6 +976,10 @@ export function useCaptionsTab() {
         }
 
         try {
+          if (useCaptionGenerationStore.getState().status === "cancelling") {
+            wasCancelled = true;
+            break;
+          }
           progressSetter(`Transcribing "${displayName}"…`);
           const rawSegments = await invoke<any[]>("generate_auto_captions", {
             videoPath: asset.path,
@@ -926,7 +988,7 @@ export function useCaptionsTab() {
             jobId,
           });
 
-          if (!isSameProject()) {
+          if (!isSameProject() || useCaptionGenerationStore.getState().status === "cancelling") {
             wasCancelled = true;
             break;
           }
@@ -954,6 +1016,12 @@ export function useCaptionsTab() {
             }
           });
           transcribedWordCount += allWords.length;
+          dlog.info(
+            "text",
+            "caption.generate.transcription_complete",
+            { segmentCount: rawSegments.length, wordCount: allWords.length },
+            generationFlow,
+          );
 
           // Build canonical Transcript and store in transcriptStore
           const transcriptId = `transcript-${asset.id}`;
@@ -981,30 +1049,25 @@ export function useCaptionsTab() {
           // Run Smart NLE Segmentation with selected pacing preset
           progressSetter("Applying smart subtitle segmentation…");
           const segmentedCues = segmentWordTimestamps(allWords, {
-            preset: pacingPreset,
+            preset: kineticStyle?.mode === "word-highlight" ? "phrase" : pacingPreset,
+            maxLines: 1,
+            maxWordsPerCue: kineticStyle?.preferredWordsPerCue ?? (pacingPreset === "kinetic" ? 3 : 5),
+            ...(kineticStyle?.mode === "word-highlight" ? { maxCharsPerLine: 36 } : {}),
           });
 
-          const clipStartSec = mediaClip.startTime;
-          const clipTrimInSec = (mediaClip as any).trimIn || 0;
-          const clipDurationSec = mediaClip.duration;
-
           segmentedCues.forEach((sc, idx) => {
-            const cueStartSec = sc.startMs / 1000;
-            const cueEndSec = sc.endMs / 1000;
-            const relativeStartSec = cueStartSec - clipTrimInSec;
-            const relativeEndSec = cueEndSec - clipTrimInSec;
-            const overlapStartSec = Math.max(0, relativeStartSec);
-            const overlapEndSec = Math.min(clipDurationSec, relativeEndSec);
-
-            // Whisper timestamps are source-relative. A cue can straddle the
-            // media clip's trim boundary, so clamp the overlap instead of
-            // dropping it and falsely reporting that no speech was detected.
-            if (overlapEndSec > overlapStartSec) {
-              const finalStartSec = clipStartSec + overlapStartSec;
-              const finalDurationSec = overlapEndSec - overlapStartSec;
+            const range = sourceRangeToClipTimeline(mediaClip, sc.startMs / 1000, sc.endMs / 1000);
+            // Transcript timestamps are source-relative, including on retimed clips.
+            if (range) {
+              const finalStartSec = range.start;
+              const finalDurationSec = range.end - range.start;
               const finalEndSec = finalStartSec + finalDurationSec;
 
               const cueId = `caption-${Date.now()}-${mediaClip.id}-${idx}`;
+              const captionPreset = activeTemplate
+                ? (activeTemplate.patch as Partial<TextClip> | undefined)
+                    ?.captionPreset ?? resolveCaptionPreset(activeTemplate)
+                : undefined;
 
               generatedCues.push({
                 id: cueId,
@@ -1012,10 +1075,14 @@ export function useCaptionsTab() {
                 endTicks: secondsToTicks(finalEndSec),
                 text: sc.text,
                 styleVersion: 1,
+                timingSource: "speech",
               });
 
               // Create native TextClip with word timestamps, transcriptId, and linkedClipId
               const textClip = createTextClip({
+                ...(captionPreset
+                  ? captionPresetToTextClipPatch(captionPreset)
+                  : {}),
                 trackId: timelineTrackId,
                 startTime: finalStartSec,
                 duration: finalDurationSec,
@@ -1029,10 +1096,9 @@ export function useCaptionsTab() {
                 color: t.fillColor,
                 position: t.verticalPosition,
                 textRole: "caption",
-                templateId: isEffect ? undefined : activeTemplate?.id,
-                templateDefinition: isEffect
-                  ? undefined
-                  : (activeTemplate as any),
+                captionCueId: cueId,
+                templateId: undefined,
+                templateDefinition: undefined,
                 styleId: isEffect ? activeTemplate?.id : undefined,
                 styleRevisionId: isEffect
                   ? (activeTemplate as any)?.revisionId
@@ -1048,9 +1114,7 @@ export function useCaptionsTab() {
                   ? (activeTemplate as any)?.styleDefinition ||
                     (activeTemplate as any)?.templateData
                   : undefined,
-                captionPreset: isEffect
-                  ? (activeTemplate as any)?.patch?.captionPreset
-                  : undefined,
+                captionPreset,
                 words: sc.words.map((w) => ({
                   word: w.word,
                   start: w.start,
@@ -1086,6 +1150,16 @@ export function useCaptionsTab() {
             }
           });
         } catch (clipErr: any) {
+          dlog.error(
+            "text",
+            "caption.generate.source_failed",
+            {
+              errorName:
+                clipErr instanceof Error ? clipErr.name : typeof clipErr,
+              cancelled: clipErr?.type === "Cancelled",
+            },
+            generationFlow,
+          );
           if (clipErr?.type === "Cancelled") {
             wasCancelled = true;
             toast.info("Transcription cancelled");
@@ -1107,12 +1181,37 @@ export function useCaptionsTab() {
         }
       }
 
-      if (!isSameProject()) {
+      if (!isSameProject() || wasCancelled || useCaptionGenerationStore.getState().status === "cancelling") {
         return;
       }
 
       if (generatedCues.length > 0) {
+        const generatedTrack = {
+          ...captionTrack,
+          cues: [...generatedCues].sort((a, b) => a.startTicks - b.startTicks),
+        };
+        const kineticResult = kineticStyle
+          ? applyGeneratedKineticCaptions(
+              generatedTrack, generatedTimelineClips, applyReduceMotionToCaptionStyle(kineticStyle, reduceKineticMotion),
+              canvasWidth, canvasHeight, project?.frameRate ?? 30,
+              captionSpeechWords([...clips, ...generatedTimelineClips], { transcripts: useTimelineStore.getState().transcripts }),
+            )
+          : null;
         const history = useHistoryStore.getState();
+        dlog.info(
+          "text",
+          "caption.generate.timeline_apply_started",
+          {
+            cueCount: generatedCues.length,
+            projectionCount: generatedTimelineClips.length,
+            linkedProjectionCount: generatedTimelineClips.filter(
+              (clip) => Boolean(clip.captionCueId),
+            ).length,
+            addedCaptionTrack: !activeTrack,
+            addedTimelineTrack: !timelineCaptionTrack,
+          },
+          generationFlow,
+        );
         history.beginTransaction("Auto-Generate Captions");
         try {
           if (!activeTrack) {
@@ -1139,8 +1238,25 @@ export function useCaptionsTab() {
               "Auto-Generate Captions",
             ),
           );
-          history.execute(new BatchAddClipsCommand(generatedTimelineClips));
+          if (kineticResult) {
+            history.execute(new UpdateCaptionTrackCommand(
+              generatedTrack, kineticResult.track, "Apply Kinetic Caption Style",
+            ));
+          }
+          history.execute(new BatchAddClipsCommand(kineticResult?.clips ?? generatedTimelineClips));
           history.commitTransaction();
+          dlog.info(
+            "text",
+            "caption.generate.timeline_apply_completed",
+            {
+              cueCount: generatedCues.length,
+              projectionCount: generatedTimelineClips.length,
+              durationMs: Number(
+                (performance.now() - generationStartedAt).toFixed(1),
+              ),
+            },
+            generationFlow,
+          );
         } catch (genErr) {
           history.rollbackTransaction();
           throw genErr;
@@ -1155,6 +1271,17 @@ export function useCaptionsTab() {
           "Selected media is still loading or missing a local file path. Please wait a moment and try again.",
         );
       } else {
+        dlog.warn(
+          "text",
+          "caption.generate.no_cues",
+          {
+            transcribedWordCount,
+            cuesOutsideSelectedRange,
+            skippedUnreadyAssets,
+            wasCancelled,
+          },
+          generationFlow,
+        );
         setErrorMsg(
           transcribedWordCount > 0 && cuesOutsideSelectedRange > 0
             ? "Speech was detected, but it falls outside the selected clip's trimmed range. Check the clip trim or select the full clip."
@@ -1164,30 +1291,20 @@ export function useCaptionsTab() {
         );
       }
     } catch (err: any) {
+      dlog.error(
+        "text",
+        "caption.generate.failed",
+        {
+          errorName: err instanceof Error ? err.name : typeof err,
+          durationMs: Number(
+            (performance.now() - generationStartedAt).toFixed(1),
+          ),
+        },
+        generationFlow,
+      );
       setErrorMsg(err.message || "Failed to generate captions.");
     } finally {
       progressSetter(null);
-    }
-  };
-
-  // ── Model download ─────────────────────────────────────────────────────────
-
-  const handleDownloadModel = async () => {
-    updateModelDownloadState(selectedModel as any, {
-      status: "downloading",
-      errorMessage: undefined,
-    });
-    try {
-      await invoke("download_whisper_model", { size: selectedModel });
-      updateModelDownloadState(selectedModel as any, { status: "downloaded" });
-    } catch (error) {
-      updateModelDownloadState(selectedModel as any, {
-        status: "error",
-        errorMessage: String(error),
-      });
-      setErrorMsg(
-        `Could not download the ${selectedModel} model: ${String(error)}`,
-      );
     }
   };
 
@@ -1195,10 +1312,82 @@ export function useCaptionsTab() {
 
   const handleCueTextChange = (cue: CaptionCue, text: string) => {
     if (!activeTrack) return;
+    const group = activeTrack.kineticGroups?.find((item) => item.id === cue.groupId);
+    if (group?.renderMode === "choreography") {
+      const bar = timelineCaptionClips.find((item) => item.captionCueId === cue.id || item.captionCueIds?.includes(cue.id));
+      if (!bar) return;
+      const next = editCaptionTrack(activeTrack, { ...bar, captionCueId: cue.id, captionCueIds: [cue.id] },
+        { type: "update", clipId: bar.id, text }, {
+          width: canvasWidth, height: canvasHeight, fps: project?.frameRate ?? 30,
+          speechWords: captionSpeechWords(clips, { transcripts: useTimelineStore.getState().transcripts }),
+        });
+      useHistoryStore.getState().execute(new UpdateCaptionTrackCommand(activeTrack, next, "Edit Caption"));
+      return;
+    }
+    const updatedCue = { ...cue, text };
+    let nextTrack: CaptionTrack | null =
+      cue.timingSource === "typed"
+        ? {
+            ...activeTrack,
+            cues: activeTrack.cues.map((item) =>
+              item.id === cue.id ? updatedCue : item,
+            ),
+            syntheticWordTicksByCueId: {
+              ...activeTrack.syntheticWordTicksByCueId,
+              [cue.id]: createSyntheticWordTicks(
+                cue.id,
+                text,
+                cue.startTicks,
+                cue.endTicks,
+              ),
+            },
+          }
+        : null;
 
-    // Also sync matching timeline clip if found
+    let projectedText = text;
+    let projectedStartTime = ticksToSeconds(cue.startTicks);
+    let projectedDuration = ticksToSeconds(cue.endTicks - cue.startTicks);
+    let kineticProjection: Partial<TextClip> = {};
+    const kineticGroup = cue.groupId
+      ? activeTrack.kineticGroups?.find((group) => group.id === cue.groupId)
+      : undefined;
+    if (kineticGroup) {
+      const baseTrack: CaptionTrack = nextTrack ?? {
+        ...activeTrack,
+        cues: activeTrack.cues.map((item) => item.id === cue.id ? updatedCue : item),
+      };
+      const preset =
+        findCaptionMotionStyle(kineticGroup.presetId) ??
+        KINETIC_CAPTION_PACK[0];
+      const run = createKineticCaptionRun(
+        baseTrack,
+        kineticGroup.cueIds,
+        preset,
+        canvasWidth,
+        canvasHeight,
+        project?.frameRate ?? 30,
+        kineticGroup,
+      );
+      nextTrack = run.track;
+      projectedText = run.text;
+      projectedStartTime = ticksToSeconds(run.startTicks);
+      projectedDuration = ticksToSeconds(run.endTicks - run.startTicks);
+      kineticProjection = {
+        captionGroupId: run.group.id,
+        captionCueIds: run.cueIds,
+        resolvedChoreography: run.group.resolvedChoreography,
+        kineticOverrides: run.group.kineticOverrides,
+      };
+    }
+
+    // Prefer stable identity; retain a timing fallback for older projects that
+    // predate captionCueId on timeline projections.
     const matchingClip = timelineCaptionClips.find(
-      (c) => Math.abs(c.startTime - ticksToSeconds(cue.startTicks)) < 0.1,
+      (c) => c.captionCueId === cue.id || c.captionCueIds?.includes(cue.id),
+    ) ?? timelineCaptionClips.find(
+      (c) =>
+        !c.captionCueId &&
+        Math.abs(c.startTime - ticksToSeconds(cue.startTicks)) < 0.1,
     );
 
     if (matchingClip) {
@@ -1206,12 +1395,22 @@ export function useCaptionsTab() {
       history.beginTransaction("Update Caption Cue");
       try {
         history.execute(
-          new UpdateCaptionCueCommand(activeTrack, { ...cue, text }),
+          nextTrack
+            ? new UpdateCaptionTrackCommand(
+                activeTrack,
+                nextTrack,
+                kineticGroup ? "Edit Kinetic Caption" : "Edit Typed Caption",
+              )
+            : new UpdateCaptionCueCommand(activeTrack, updatedCue),
         );
         history.execute(
           new UpdateClipCommand(matchingClip.id, matchingClip, {
-            text,
-          } as any),
+            text: projectedText,
+            startTime: projectedStartTime,
+            duration: projectedDuration,
+            ...kineticProjection,
+            ...(kineticGroup ? {} : { captionCueId: cue.id }),
+          } as Partial<TextClip>),
         );
         history.commitTransaction();
       } catch (err) {
@@ -1219,13 +1418,207 @@ export function useCaptionsTab() {
         throw err;
       }
     } else {
-      execute(new UpdateCaptionCueCommand(activeTrack, { ...cue, text }));
+      execute(
+        nextTrack
+          ? new UpdateCaptionTrackCommand(
+              activeTrack,
+              nextTrack,
+              kineticGroup ? "Edit Kinetic Caption" : "Edit Typed Caption",
+            )
+          : new UpdateCaptionCueCommand(activeTrack, updatedCue),
+      );
     }
   };
 
   const handleCueDelete = (cueId: string) => {
     if (!activeTrack) return;
-    execute(new RemoveCaptionCueCommand(activeTrack, cueId));
+    const cue = activeTrack.cues.find((item) => item.id === cueId);
+    const group = cue?.groupId
+      ? activeTrack.kineticGroups?.find((item) => item.id === cue.groupId)
+      : undefined;
+    if (cue && group?.renderMode === "choreography") {
+      const bar = timelineCaptionClips.find((item) => item.captionCueId === cueId || item.captionCueIds?.includes(cueId));
+      if (!bar) return;
+      const next = editCaptionTrack(activeTrack, { ...bar, captionCueId: cueId, captionCueIds: [cueId] },
+        { type: "delete", clipId: bar.id }, {
+          width: canvasWidth, height: canvasHeight, fps: project?.frameRate ?? 30,
+          speechWords: captionSpeechWords(clips, { transcripts: useTimelineStore.getState().transcripts }),
+        });
+      useHistoryStore.getState().execute(new UpdateCaptionTrackCommand(activeTrack, next, "Delete Caption"));
+      return;
+    }
+    if (!cue || !group) {
+      execute(new RemoveCaptionCueCommand(activeTrack, cueId));
+      return;
+    }
+
+    const remainingCueIds = group.cueIds.filter((id) => id !== cueId);
+    const projection = timelineCaptionClips.find((clip) => clip.captionGroupId === group.id);
+    const nextTrackBase: CaptionTrack = {
+      ...activeTrack,
+      cues: activeTrack.cues.filter((item) => item.id !== cueId),
+      syntheticWordTicksByCueId: Object.fromEntries(
+        Object.entries(activeTrack.syntheticWordTicksByCueId ?? {}).filter(([id]) => id !== cueId),
+      ),
+    };
+    const history = useHistoryStore.getState();
+    history.beginTransaction("Delete Caption Cue");
+    try {
+      if (remainingCueIds.length === 0) {
+        const nextTrack: CaptionTrack = {
+          ...nextTrackBase,
+          kineticGroups: (activeTrack.kineticGroups ?? []).filter((item) => item.id !== group.id),
+          directorDecisions: (activeTrack.directorDecisions ?? []).filter((item) => item.groupId !== group.id),
+        };
+        history.execute(new UpdateCaptionTrackCommand(activeTrack, nextTrack, "Delete Kinetic Caption"));
+        if (projection) history.execute(new DeleteClipCommand(projection.id));
+      } else {
+        const preset =
+          findCaptionMotionStyle(group.presetId) ??
+          KINETIC_CAPTION_PACK[0];
+        const run = createKineticCaptionRun(
+          nextTrackBase,
+          remainingCueIds,
+          preset,
+          canvasWidth,
+          canvasHeight,
+          project?.frameRate ?? 30,
+          group,
+        );
+        history.execute(new UpdateCaptionTrackCommand(activeTrack, run.track, "Delete Caption Cue"));
+        if (projection) {
+          history.execute(
+            new UpdateClipCommand(projection.id, projection, {
+              text: run.text,
+              startTime: ticksToSeconds(run.startTicks),
+              duration: ticksToSeconds(run.endTicks - run.startTicks),
+              captionCueIds: run.cueIds,
+              resolvedChoreography: run.group.resolvedChoreography,
+              kineticOverrides: run.group.kineticOverrides,
+            } as Partial<TextClip>),
+          );
+        }
+      }
+      history.commitTransaction();
+    } catch (error) {
+      history.rollbackTransaction();
+      throw error;
+    }
+  };
+
+  const handleRunDirector = () => {
+    const selectedCaptionClip = timelineCaptionClips.find((clip) =>
+      selectedClipIds.includes(clip.id),
+    );
+    const associatedMediaClip = selectedCaptionClip?.linkedClipId
+      ? clips.find((clip) => clip.id === selectedCaptionClip.linkedClipId)
+      : undefined;
+    const rangeClip =
+      selectedMediaClips[0] ??
+      (associatedMediaClip?.kind === "video" || associatedMediaClip?.kind === "audio"
+        ? associatedMediaClip
+        : undefined);
+    if (!rangeClip) {
+      setDirectorMessage(t("captions.director.reasonSelectMedia"));
+      return;
+    }
+    if (!activeTrack || activeTrack.cues.length === 0) {
+      setDirectorMessage(t("captions.director.reasonNoCaptions"));
+      return;
+    }
+    const rangeStartTicks = secondsToTicks(rangeClip.startTime);
+    const rangeEndTicks = secondsToTicks(rangeClip.startTime + rangeClip.duration);
+    const result = runKineticDirector(
+      activeTrack.cues,
+      { startTicks: rangeStartTicks, endTicks: rangeEndTicks },
+      directorIntensity,
+    );
+    setDirectorProposals(result.proposals);
+    setDirectorMessage(
+      result.proposals.length === 0
+        ? "No moments reached the score floor in this range."
+        : `${result.proposals.length} proposals • ${result.selectedSeconds.toFixed(1)} / ${result.budgetSeconds.toFixed(1)} s budget`,
+    );
+  };
+
+  const handleAcceptDirectorProposals = (
+    accepted: DirectorProposal[],
+    kineticPresetId?: string,
+  ) => {
+    if (!activeTrack || accepted.length === 0) return;
+    const style =
+      findCaptionMotionStyle(kineticPresetId) ??
+      KINETIC_CAPTION_PACK[0];
+    const history = useHistoryStore.getState();
+    let nextTrack = activeTrack;
+    const newProjectionClips: TextClip[] = [];
+    const decisions = [...(activeTrack.directorDecisions ?? [])];
+    for (const proposal of accepted) {
+      const run = createKineticCaptionRun(
+        nextTrack,
+        proposal.cueIds,
+        style,
+        canvasWidth,
+        canvasHeight,
+        project?.frameRate ?? 30,
+      );
+      nextTrack = run.track;
+      const decisionId = `decision-${proposal.id}`;
+      const decision = {
+        id: decisionId,
+        source: "director" as const,
+        locked: false,
+        score: proposal.score,
+        reasonCodes: proposal.reasonCodes,
+        directorVersion: "0.1.0",
+        presetId: style.id,
+        packId: run.group.packId,
+        groupId: run.group.id,
+        cueIds: run.group.cueIds,
+      };
+      decisions.push(decision);
+      nextTrack = {
+        ...nextTrack,
+        directorDecisions: [
+          ...(nextTrack.directorDecisions ?? []).filter((item) => item.id !== decision.id),
+          decision,
+        ],
+      };
+      const projection = createTextClip({
+        trackId: getOrCreateTimelineCaptionTrackId(),
+        startTime: ticksToSeconds(run.startTicks),
+        duration: ticksToSeconds(run.endTicks - run.startTicks),
+        text: run.text,
+        canvasWidth,
+        canvasHeight,
+        fontFamily: style.fontFamily,
+        fontSize: typography.fontSize,
+        fontWeight: typography.fontWeight,
+        color: typography.fillColor,
+        position: typography.verticalPosition,
+        textRole: "caption",
+      });
+      projection.captionGroupId = run.group.id;
+      projection.captionCueIds = run.cueIds;
+      projection.presetId = style.id;
+      projection.templateId = run.templateSnapshot.metadata.id;
+      projection.templateSnapshot = run.templateSnapshot;
+      projection.wordTiming = { ...style.wordTiming, enabled: true };
+      projection.resolvedChoreography = run.group.resolvedChoreography;
+      projection.kineticOverrides = run.group.kineticOverrides;
+      newProjectionClips.push(projection);
+    }
+    nextTrack = { ...nextTrack, directorDecisions: decisions };
+    history.beginTransaction(accepted.length === 1 ? "Accept Director Proposal" : "Accept Director Range");
+    try {
+      history.execute(new UpdateCaptionTrackCommand(activeTrack, nextTrack, "Accept Director Proposals"));
+      for (const clip of newProjectionClips) history.execute(new AddClipCommand(clip));
+      history.commitTransaction();
+      setDirectorProposals((proposals) => proposals.filter((item) => !accepted.includes(item)));
+    } catch (error) {
+      history.rollbackTransaction();
+      throw error;
+    }
   };
 
   // ── Return ─────────────────────────────────────────────────────────────────
@@ -1235,6 +1628,7 @@ export function useCaptionsTab() {
     activeTrack,
     cues,
     timelineCaptionClips,
+    selectedCaptionText,
     selectedMediaClips,
     canvasWidth,
     canvasHeight,
@@ -1257,7 +1651,7 @@ export function useCaptionsTab() {
     // Callbacks
     seek,
     toggleSettingsModal: () => openSettingsModal("captions"),
-    loadCaptionTemplates,
+    handleClearCaptionTemplateSelection,
     handleApplyCaptionTemplate,
     handleTypographyChange,
     handleResetToDefault,
@@ -1265,8 +1659,13 @@ export function useCaptionsTab() {
     handleExport,
     handleAddManualCaption,
     handleAutoGenerate,
-    handleDownloadModel,
     handleCueTextChange,
     handleCueDelete,
+    directorIntensity,
+    setDirectorIntensity,
+    directorProposals,
+    directorMessage,
+    handleRunDirector,
+    handleAcceptDirectorProposals,
   } as const;
 }

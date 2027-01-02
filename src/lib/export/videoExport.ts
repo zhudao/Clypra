@@ -51,6 +51,7 @@ export type VideoExportProgress = ExportProgress;
  * Video export configuration.
  */
 export interface VideoExportConfig {
+  captionTracks?: import("@/types/captions").CaptionTrack[];
   /** Timeline clips */
   clips: Clip[];
 
@@ -176,11 +177,6 @@ export function isWebCodecsSupported(): boolean {
 export async function exportVideo(
   config: VideoExportConfig,
 ): Promise<VideoExportResult> {
-  if (platform.isCapacitor()) {
-    throw new Error(
-      "[videoExport] Native video export is not available in the Capacitor runtime",
-    );
-  }
   if (!isTauriRuntime()) {
     throw new Error(
       "[videoExport] Native video export requires the desktop runtime",
@@ -463,9 +459,10 @@ export async function exportVideo(
         renderClips,
         tracks,
         assets,
-        project,
+        project, config.captionTracks ?? [],
         epoch,
         renderTransitions,
+        undefined,
       );
       let frameBytes: Uint8Array;
       const frameKey = startFrameIndex + i;

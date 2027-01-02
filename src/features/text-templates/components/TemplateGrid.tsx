@@ -138,8 +138,9 @@ export function getStaticTemplateFallback(_category: string): TemplateDefinition
 
 export function mergeCategoryTemplates(
   remote: TemplateDefinition[],
-  _category: string,
+  category: string,
 ): TemplateDefinition[] {
+  if (category === "kinetic-type") return [];
   return [...remote];
 }
 

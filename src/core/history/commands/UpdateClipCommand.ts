@@ -8,9 +8,12 @@ import type { Command } from "../Command";
 import { generateCommandId } from "../Command";
 import type { Clip } from "@/types";
 import { synchronizeClipAudioProperties } from "@/types/audio";
+import type { TextClip } from "@/types";
+import { updateConvertedKineticText } from "@/features/subtitles/convertedKineticText";
 
 interface TimelineState {
   clips: Clip[];
+  captionTracks?: import("@/types/captions").CaptionTrack[];
   epoch: number;
 }
 
@@ -50,6 +53,18 @@ export class UpdateClipCommand implements Command {
   private beforeSnapshot: Clip | null;
   private afterSnapshot: Clip | null;
 
+  getSpeedChangeClipId(): string | undefined {
+    return this.newProperties.playbackMapping !== undefined || this.newProperties.speed !== undefined
+      ? this.clipId : undefined;
+  }
+
+  getCaptionEdit() {
+    const textProperties = this.newProperties as Partial<TextClip>;
+    if (textProperties.text === undefined && textProperties.fontFamily === undefined && this.newProperties.startTime === undefined && this.newProperties.duration === undefined) return undefined;
+    return { type: "update" as const, clipId: this.clipId, text: (this.newProperties as Partial<TextClip>).text as string | undefined,
+      fontFamily: textProperties.fontFamily, startTime: this.newProperties.startTime, duration: this.newProperties.duration };
+  }
+
   apply(state: TimelineState): TimelineState {
     const currentClip = state.clips.find((clip) => clip.id === this.clipId);
     if (!currentClip) return state;
@@ -67,13 +82,18 @@ export class UpdateClipCommand implements Command {
       const linkOffsetSeconds = this.newProperties.startTime !== undefined && linkedSource
         ? this.newProperties.startTime - linkedSource.startTime
         : synchronized.audio?.linkOffsetSeconds;
-      this.afterSnapshot = cloneClipSnapshot({
+      const next = {
         ...currentClip,
         ...synchronized,
         ...(synchronized.audio && linkOffsetSeconds !== undefined
           ? { audio: { ...synchronized.audio, linkOffsetSeconds } }
           : {}),
-      });
+      };
+      const text = (this.newProperties as Partial<TextClip>).text;
+      this.afterSnapshot = cloneClipSnapshot(
+        currentClip.kind === "text" && (currentClip as TextClip).convertedKinetic && text !== undefined
+          ? updateConvertedKineticText(next as TextClip, text) : next,
+      );
     }
 
     return {
@@ -82,6 +102,7 @@ export class UpdateClipCommand implements Command {
         if (clip.id !== this.clipId) return clip;
         return cloneClipSnapshot(this.afterSnapshot!);
       }),
+      captionTracks: state.captionTracks,
       epoch: state.epoch + 1, // ✅ Epoch increment inside command
     };
   }

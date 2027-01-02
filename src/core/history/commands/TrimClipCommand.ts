@@ -5,9 +5,11 @@
 import type { Command } from "../Command";
 import { generateCommandId } from "../Command";
 import type { Clip } from "@/types";
+import type { CaptionTrack } from "@/types/captions";
 
 interface TimelineState {
   clips: Clip[];
+  captionTracks?: CaptionTrack[];
   epoch: number;
 }
 
@@ -31,19 +33,24 @@ export class TrimClipCommand implements Command {
     this.timestamp = Date.now();
   }
 
+  getCaptionEdit() {
+    return { type: "trim" as const, clipId: this.clipId, leftDelta: this.newTrimIn - this.oldTrimIn, duration: this.newDuration };
+  }
+
   apply(state: TimelineState): TimelineState {
+    const clips = state.clips.map((clip) => {
+      if (clip.id !== this.clipId) return clip;
+      return {
+        ...clip,
+        trimIn: this.newTrimIn,
+        trimOut: this.newTrimOut,
+        duration: this.newDuration,
+      };
+    });
     return {
       ...state,
-      clips: state.clips.map((clip) =>
-        clip.id === this.clipId
-          ? {
-              ...clip,
-              trimIn: this.newTrimIn,
-              trimOut: this.newTrimOut,
-              duration: this.newDuration,
-            }
-          : clip,
-      ),
+      clips,
+      captionTracks: state.captionTracks,
       epoch: state.epoch + 1, // ✅ Epoch increment inside command
     };
   }

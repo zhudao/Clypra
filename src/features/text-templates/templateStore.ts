@@ -56,9 +56,8 @@ export const useTemplateStore = create<TemplateState>((set, get) => ({
       // The template API owns the revision-aware IndexedDB cache. Do not put
       // the catalog through the generic localStorage API cache as well.
       const apiTemplates = await TextEffectsApi.getTemplatesIndex();
-
       set({
-        templates: apiTemplates,
+        templates: apiTemplates.filter((template) => template.category !== "kinetic-type"),
         isApiConnected: true,
         isLoading: false,
       });

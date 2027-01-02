@@ -1,4 +1,8 @@
 import type { TemplateTextProperties } from "@/features/text-templates/types";
+import type {
+  BeatOverrideDelta,
+  ResolvedChoreographyPlan,
+} from "@clypra-studio/engine";
 
 export const CAPTION_MODEL_VERSION = 2;
 export const TICKS_PER_SECOND = 1_000_000;
@@ -68,16 +72,83 @@ export interface CaptionCue {
   styleOverride?: Partial<TemplateTextProperties>;
   styleVersion: number;
   effectVersion?: number;
+  groupId?: string;
+  timingSource?: "speech" | "typed";
+  /** Origin of a cue reconstructed from a legacy caption bar. */
+  source?: "migrated-from-clip";
+}
+
+export interface CaptionWordTick {
+  id: string;
+  cueId: string;
+  text: string;
+  startTicks: number;
+  endTicks: number;
+  probability?: number;
+}
+
+/** User-authored placement transform shared by every beat in a kinetic caption group. */
+export interface KineticCaptionTransform {
+  /** Normalized center of the unmodified choreography used as the transform pivot. */
+  anchorX: number;
+  anchorY: number;
+  /** Project-space offset from the choreography anchor. */
+  offsetX: number;
+  offsetY: number;
+  scaleX: number;
+  scaleY: number;
+  rotationDeg: number;
+}
+
+export interface KineticCaptionGroup {
+  id: string;
+  cueIds: string[];
+  packId: string;
+  presetId: string;
+  rendererVersion: string;
+  resolvedChoreography: ResolvedChoreographyPlan;
+  kineticOverrides: Record<string, BeatOverrideDelta>;
+  /** Placement applied after choreography evaluation, persisted with the track owner. */
+  transform?: KineticCaptionTransform;
+  solverVersion?: string;
+  renderMode?: "choreography";
+  /** Preserve the accessibility setting when a highlight group is re-solved. */
+  highlightReducedMotion?: boolean;
+  /** Optional word highlight composed with a reveal preset. */
+  highlightStyleId?: string;
+  revealReducedMotion?: boolean;
+  /** Cues remain available for sidecar export after conversion. */
+  convertedToText?: boolean;
+  /** Stable contributors used to remap sparse overrides when a group is solved again. */
+  beatWordIds?: Record<string, string[]>;
+}
+
+export interface CaptionDirectorDecision {
+  id: string;
+  source: "user" | "director";
+  locked: boolean;
+  score: number;
+  reasonCodes: string[];
+  directorVersion: string;
+  presetId: string;
+  packId: string;
+  groupId: string;
+  cueIds: string[];
 }
 
 export interface CaptionTrack {
   id: string;
   captionModelVersion: number;
+  /** Timeline lane used by derived caption bars. */
+  timelineTrackId?: string;
   name: string;
   visible: boolean;
   locked: boolean;
   defaultStyle: TemplateTextProperties;
   cues: CaptionCue[];
+  kineticGroups?: KineticCaptionGroup[];
+  directorDecisions?: CaptionDirectorDecision[];
+  syntheticWordTicksByCueId?: Record<string, CaptionWordTick[]>;
 }
 
 export const DEFAULT_CAPTION_STYLE: TemplateTextProperties = {
@@ -113,6 +184,25 @@ export function frameIndexToTicks(frameIndex: number, fps: number): number {
   if (!Number.isFinite(frameIndex) || frameIndex <= 0) return 0;
   const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
   return Math.round((frameIndex / safeFps) * TICKS_PER_SECOND);
+}
+
+/** Create deterministic synthetic word ticks for authored typed caption text. */
+export function createSyntheticWordTicks(
+  cueId: string,
+  text: string,
+  startTicks: number,
+  endTicks: number,
+): CaptionWordTick[] {
+  const tokens = text.trim().split(/\s+/u).filter(Boolean);
+  if (tokens.length === 0 || endTicks <= startTicks) return [];
+  const span = endTicks - startTicks;
+  return tokens.map((word, index) => ({
+    id: `tw_${cueId}_${index}`,
+    cueId,
+    text: word,
+    startTicks: startTicks + Math.floor((span * index) / tokens.length),
+    endTicks: startTicks + Math.floor((span * (index + 1)) / tokens.length),
+  }));
 }
 
 // ---------------------------------------------------------------------------

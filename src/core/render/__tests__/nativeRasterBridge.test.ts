@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { EvaluatedScene } from "@/core/evaluation/types";
+import { createIntroPopV1Template, solveKineticChoreography, KINETIC_TICKS_PER_SECOND } from "@clypra-studio/engine";
 import { buildNativeImageAssetId } from "@/core/render/nativeRasterAssetIds";
 
 const mocks = vi.hoisted(() => ({
@@ -85,6 +86,144 @@ describe("NativeRasterBridge", () => {
       assetId: "native-text:title:hash",
       rgba: [255, 255, 255, 255],
     }));
+    bridge.dispose();
+  });
+
+  it("keeps a caption attached to its clip when the user moves the clip", async () => {
+    mocks.rasterizeText.mockResolvedValue({
+      assetId: "native-caption:caption-layout:hash",
+      rgba: [255, 255, 255, 255],
+      width: 80,
+      height: 30,
+      x: 150,
+      y: 350,
+      rotation: 0,
+      opacity: 1,
+      zIndex: 1,
+      blendMode: "normal",
+      isText: true,
+      positionMode: "absolute",
+      bleedX: 50,
+      bleedY: 150,
+    });
+    const scene = {
+      visualLayers: [{
+        layerType: "text",
+        layerId: "caption-layout",
+        clipId: "caption-layout",
+        clipKind: "text",
+        textRole: "caption",
+        captionCue: {
+          id: "cue-1",
+          words: [{ id: "word-1", text: "Hello", startMs: 0, endMs: 300 }],
+          text: "Hello",
+          startMs: 0,
+          endMs: 300,
+        },
+        templateId: "fire-orange",
+        text: "Hello",
+        x: 100,
+        y: 200,
+        width: 300,
+        height: 80,
+        rotation: 0,
+        opacity: 1,
+        zIndex: 1,
+        blendMode: "normal",
+      }],
+      metadata: { canvasWidth: 1920, canvasHeight: 1080 },
+    } as unknown as EvaluatedScene;
+    const bridge = new NativeRasterBridge();
+
+    await bridge.rasterize(scene, {
+      frameKey: 0,
+      phase: "visible-playback",
+      nonBlockingText: true,
+    });
+    await vi.waitFor(() => expect(mocks.register).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const reused = await bridge.rasterize(scene, {
+      frameKey: 1,
+      phase: "visible-playback",
+      nonBlockingText: true,
+    });
+    expect(reused[0]).toMatchObject({
+      x: 150,
+      y: 350,
+      displayWidth: 80,
+      displayHeight: 30,
+    });
+
+    const movedScene = {
+      ...scene,
+      visualLayers: [{
+        ...scene.visualLayers[0],
+        x: 140,
+        y: 240,
+      }],
+    } as unknown as EvaluatedScene;
+    const moved = await bridge.rasterize(movedScene, {
+      frameKey: 2,
+      phase: "visible-playback",
+      nonBlockingText: true,
+    });
+    expect(moved[0]).toMatchObject({
+      x: 190,
+      y: 390,
+      displayWidth: 80,
+      displayHeight: 30,
+    });
+    expect(mocks.rasterizeText).toHaveBeenCalledTimes(1);
+    bridge.dispose();
+  });
+
+  it("rasterizes track-owned kinetic caption beats without a runtime flag", async () => {
+    const artifact = createIntroPopV1Template();
+    const plan = solveKineticChoreography(artifact.document.choreography!, {
+      text: "User supplied kinetic copy",
+      targetDurationTicks: 5 * KINETIC_TICKS_PER_SECOND,
+      canvasWidth: 1920,
+      canvasHeight: 1080,
+      fps: 30,
+    }, { templateId: artifact.metadata.id });
+    mocks.rasterizeText.mockImplementation(async (layer: any) => ({
+      assetId: `native-text:${layer.layerId}`,
+      rgba: [255, 255, 255, 255],
+      width: 64,
+      height: 32,
+      x: 0,
+      y: 0,
+      rotation: 0,
+      opacity: 1,
+      zIndex: 0,
+      blendMode: "normal",
+      isText: true,
+    }));
+    const bridge = new NativeRasterBridge();
+    const retained = await bridge.rasterize({
+      visualLayers: [{
+        layerType: "text", layerId: "kinetic", clipKind: "text-template", textRole: "caption",
+        text: "User supplied kinetic copy", width: 500, height: 100,
+        x: 0, y: 0, opacity: 1, zIndex: 1, time: 8.2, clipStartTime: 8,
+        captionCue: { id: "original", text: "Original caption", words: [], startMs: 0, endMs: 5000 },
+        templateSnapshot: artifact, templateControlValues: {}, resolvedChoreography: plan,
+      }],
+      metadata: { canvasWidth: 1080, canvasHeight: 1920 },
+    } as unknown as EvaluatedScene, { frameKey: 0 });
+    expect(retained.length).toBeGreaterThan(0);
+    expect(retained.every((snapshot) => snapshot.layerId?.startsWith("kinetic:"))).toBe(true);
+    expect(bridge.getTextVisualSnapshot("kinetic")).toMatchObject({ selectionBoundsTight: true });
+    expect(bridge.getTextVisualSnapshot("kinetic")?.displayWidth).toBeGreaterThan(0);
+    expect(mocks.rasterizeText).toHaveBeenCalled();
+    for (const [layer] of mocks.rasterizeText.mock.calls) {
+      expect(layer.clipKind).toBe("text");
+      expect(layer.templateSnapshot).toBeUndefined();
+      expect(layer.captionCue).toBeUndefined();
+      expect(layer.captionPreset).toBeUndefined();
+      expect(layer.fontSize).toBe(Math.max(12, Math.round(plan.beats[0].style.fontSizeFractionOfHeight * 1920)));
+      expect(layer.text).not.toContain("STOP SCROLLING");
+    }
     bridge.dispose();
   });
 

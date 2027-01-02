@@ -10,10 +10,6 @@ export class TauriPlatformAdapter implements PlatformInterface {
   isTauri() {
     return true;
   }
-  isCapacitor() {
-    return false;
-  }
-
   constructor() {}
 
   convertFileSrc(path: string): string {
@@ -29,10 +25,6 @@ export class TauriPlatformAdapter implements PlatformInterface {
     } catch {
       return path;
     }
-  }
-
-  async saveAndShareVideo(blob: Blob, filename: string): Promise<string> {
-    throw new Error("Sharing is only supported on mobile devices.");
   }
 
   async appDataDir(): Promise<string> {
@@ -65,6 +57,22 @@ export class TauriPlatformAdapter implements PlatformInterface {
         return false;
       }
     }
+  }
+
+  async readAppLocalDataFile(fileName: string): Promise<string | null> {
+    if (!/^[A-Za-z0-9._-]+$/.test(fileName) || fileName === "." || fileName === "..") {
+      throw new Error("Invalid app-local data filename.");
+    }
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string | null>("read_custom_caption_styles", { fileName });
+  }
+
+  async writeAppLocalDataFile(fileName: string, contents: string): Promise<void> {
+    if (!/^[A-Za-z0-9._-]+$/.test(fileName) || fileName === "." || fileName === "..") {
+      throw new Error("Invalid app-local data filename.");
+    }
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("write_custom_caption_styles", { fileName, contents });
   }
 
   async openFileDialog(options: { multiple?: boolean; directory?: boolean; filters?: { name: string; extensions: string[] }[] }): Promise<SelectedFile[] | null> {

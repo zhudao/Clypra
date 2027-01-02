@@ -19,8 +19,27 @@ enum ExportOverlayComposer {
         let outPreset: ClipMotionPreset?
         let loopPreset: ClipMotionPreset?
         let hasAnimation: Bool
+        var kineticPlan: KineticChoreographyRuntime.BatchPlanEnvelope? = nil
+        var kineticBeatImages: [String: CIImage]? = nil
+        var kineticGatedNotices: [String] = []
 
         func imageAt(timeSec: Double, renderSize: CGSize) -> CIImage {
+            if let plan = kineticPlan, let beatImgs = kineticBeatImages {
+                let localT = max(0.0, timeSec - startSec)
+                let beatStates = KineticChoreographyRuntime.states(in: plan, localTimeSec: localT)
+                var composed = CIImage.empty()
+                for st in beatStates {
+                    guard st.opacity > 0.001, let baseCI = beatImgs[st.rasterKey] else { continue }
+                    let transformed = KineticChoreographyRuntime.applyBeatState(
+                        baseCI,
+                        state: st,
+                        renderSize: renderSize,
+                        preblurInParityContext: true
+                    )
+                    composed = transformed.composited(over: composed)
+                }
+                return composed
+            }
             guard hasAnimation, let cg = baseCGImage, let c = clip else { return image }
             let anim = ClipAnimationCatalog.evaluatePresets(
                 inPreset: inPreset,
@@ -130,6 +149,58 @@ enum ExportOverlayComposer {
             case .caption:
                 let raw = clip.textContent.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !raw.isEmpty else { continue }
+                let kineticJson = (clip.textTemplateSpecJson ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !kineticJson.isEmpty && KineticChoreographyRuntime.isKineticTemplate(rawJson: kineticJson) {
+                    let dur = max(0.5, clip.durationSec)
+                    let controls = clip.textTemplateControlsJson ?? "{}"
+                    if let requestJson = KineticChoreographyRuntime.buildBatchRequestJson(
+                        templateRawJson: kineticJson,
+                        controlsJson: controls,
+                        text: raw,
+                        durationSec: dur,
+                        canvasWidth: Int(renderSize.width.rounded()),
+                        canvasHeight: Int(renderSize.height.rounded()),
+                        fps: 30.0
+                    ), let plan = await awaitKineticBatch(requestJson: requestJson) {
+                        var beatImages: [String: CIImage] = [:]
+                        let outW = Int(renderSize.width.rounded())
+                        let outH = Int(renderSize.height.rounded())
+                        for beat in KineticChoreographyRuntime.uniqueBeats(in: plan) {
+                            if let image = await awaitKineticBeat(
+                                beatJson: beat.rawJson,
+                                rasterKey: beat.rasterKey,
+                                outputWidthPx: outW,
+                                outputHeightPx: outH
+                            ), let cgImage = image.cgImage {
+                                beatImages[beat.rasterKey] = CIImage(cgImage: cgImage)
+                            }
+                        }
+                        if !beatImages.isEmpty {
+                            result.append(PreparedOverlay(
+                                startSec: start,
+                                endSec: end,
+                                image: CIImage.empty(),
+                                blendMode: clip.blendMode,
+                                baseCGImage: nil,
+                                targetSize: renderSize,
+                                clip: clip,
+                                inPreset: nil,
+                                outPreset: nil,
+                                loopPreset: nil,
+                                hasAnimation: true,
+                                kineticPlan: plan,
+                                kineticBeatImages: beatImages
+                            ))
+                            continue
+                        }
+                    }
+                    let message = "Kinetic caption failed to render on v\(TemplateRendererCompatibility.bundledRendererVersion)"
+                    if let placeholder = renderUnsupportedTemplatePlaceholder(message: message, renderSize: renderSize),
+                       let overlay = makePrepared(startSec: start, endSec: end, image: placeholder, targetSize: placeholder.size, clip: clip, renderSize: renderSize) {
+                        result.append(overlay)
+                    }
+                    continue
+                }
                 let styleJson = clip.captionStyleJson ?? SubtitleTools.builtInStyles[0].toPresetJson()
                 let dur = max(0.4, clip.durationSec)
                 let words = raw.split { $0.isWhitespace }.map(String.init)
@@ -170,6 +241,78 @@ enum ExportOverlayComposer {
                 let tplRaw = (clip.textTemplateSpecJson ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
                 if !tplRaw.isEmpty {
+                    // Fail explicitly with a labeled placeholder if the template requires a newer renderer
+                    // than our frozen 1.6.0 bundle — NEVER silently fall back to styled text.
+                    switch TemplateRendererCompatibility.resolveTemplateExportAction(rawJson: tplRaw) {
+                    case .unsupportedPlaceholder(_, let message):
+                        if let placeholder = renderUnsupportedTemplatePlaceholder(message: message, renderSize: renderSize) {
+                            if let ov = makePrepared(startSec: start, endSec: end, image: placeholder, targetSize: placeholder.size, clip: clip, renderSize: renderSize) {
+                                result.append(ov)
+                            }
+                        }
+                        continue
+                    case .renderTemplate:
+                        break
+                    }
+                    // M1b: v4 kinetic choreography templates run on the frozen 1.7.0 engine bundle
+                    // using ONE batched solve per clip + retained per-beat bitmaps at export scale.
+                    if KineticChoreographyRuntime.isKineticTemplate(rawJson: tplRaw) {
+                        let dur = max(0.5, clip.durationSec)
+                        let ctrl = clip.textTemplateControlsJson ?? "{}"
+                        let gatedNotices = KineticChoreographyRuntime.detectGatedNotices(rawJson: tplRaw, controlsJson: ctrl)
+                        if !gatedNotices.isEmpty {
+                            NSLog("[KineticExport] Gated notices for clip %@: %@", clip.id, gatedNotices.joined(separator: "; "))
+                        }
+                        if let reqJson = KineticChoreographyRuntime.buildBatchRequestJson(
+                            templateRawJson: tplRaw,
+                            controlsJson: ctrl,
+                            text: clip.textContent,
+                            durationSec: dur,
+                            canvasWidth: Int(renderSize.width.rounded()),
+                            canvasHeight: Int(renderSize.height.rounded()),
+                            fps: 30.0
+                        ), let envelope = await awaitKineticBatch(requestJson: reqJson) {
+                            var beatImages: [String: CIImage] = [:]
+                            let outW = Int(renderSize.width.rounded())
+                            let outH = Int(renderSize.height.rounded())
+                            for beat in KineticChoreographyRuntime.uniqueBeats(in: envelope) {
+                                if let uiImg = await awaitKineticBeat(
+                                    beatJson: beat.rawJson,
+                                    rasterKey: beat.rasterKey,
+                                    outputWidthPx: outW,
+                                    outputHeightPx: outH
+                                ), let cg = uiImg.cgImage {
+                                    beatImages[beat.rasterKey] = CIImage(cgImage: cg)
+                                }
+                            }
+                            if !beatImages.isEmpty {
+                                result.append(PreparedOverlay(
+                                    startSec: start,
+                                    endSec: end,
+                                    image: CIImage.empty(),
+                                    blendMode: clip.blendMode,
+                                    baseCGImage: nil,
+                                    targetSize: renderSize,
+                                    clip: clip,
+                                    inPreset: nil,
+                                    outPreset: nil,
+                                    loopPreset: nil,
+                                    hasAnimation: true,
+                                    kineticPlan: envelope,
+                                    kineticBeatImages: beatImages,
+                                    kineticGatedNotices: gatedNotices
+                                ))
+                                continue
+                            }
+                        }
+                        // Explicit placeholder on kinetic failure — never silently fall back to styled text.
+                        let failMsg = "Kinetic template failed to render on v\(TemplateRendererCompatibility.bundledRendererVersion)"
+                        if let ph = renderUnsupportedTemplatePlaceholder(message: failMsg, renderSize: renderSize),
+                           let ov = makePrepared(startSec: start, endSec: end, image: ph, targetSize: ph.size, clip: clip, renderSize: renderSize) {
+                            result.append(ov)
+                        }
+                        continue
+                    }
                     // Animated Studio Text Template: sample frame windows across clip duration.
                     let dur = max(0.5, clip.durationSec)
                     let ctrl = clip.textTemplateControlsJson ?? "{}"
@@ -531,6 +674,49 @@ enum ExportOverlayComposer {
         return aspectFit(src: imgSize, maxW: maxW, maxH: maxH)
     }
 
+    /// Explicit labeled placeholder rendered whenever a template requires a newer
+    /// `rendererVersion` than the bundled engine supports (no silent fallback to styled text).
+    private static func renderUnsupportedTemplatePlaceholder(message: String, renderSize: CGSize) -> UIImage? {
+        let w = max(240.0, renderSize.width * 0.72)
+        let h = max(96.0, renderSize.height * 0.16)
+        let size = CGSize(width: w, height: h)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = false
+        return UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
+            let rect = CGRect(origin: .zero, size: size).insetBy(dx: 2, dy: 2)
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: max(10, h * 0.14))
+            UIColor(red: 0.09, green: 0.09, blue: 0.12, alpha: 0.90).setFill()
+            path.fill()
+            UIColor(red: 0.96, green: 0.62, blue: 0.04, alpha: 0.95).setStroke()
+            path.lineWidth = max(2.0, h * 0.025)
+            path.stroke()
+
+            let style = NSMutableParagraphStyle()
+            style.alignment = .center
+            let fontSize = max(14.0, min(34.0, h * 0.22))
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
+                .foregroundColor: UIColor(red: 0.99, green: 0.89, blue: 0.54, alpha: 1.0),
+                .paragraphStyle: style,
+            ]
+            let ns = message as NSString
+            let textRect = ns.boundingRect(
+                with: CGSize(width: rect.width - 28, height: rect.height - 16),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs,
+                context: nil
+            )
+            let drawRect = CGRect(
+                x: rect.minX + 14,
+                y: rect.midY - textRect.height * 0.5,
+                width: rect.width - 28,
+                height: textRect.height + 2
+            )
+            ns.draw(in: drawRect, withAttributes: attrs)
+        }
+    }
+
     private static func aspectFit(src: CGSize, maxW: CGFloat, maxH: CGFloat) -> CGSize {
         let aspect = max(0.15, src.width / max(1.0, src.height))
         let w = min(maxW, maxH * aspect)
@@ -578,6 +764,38 @@ enum ExportOverlayComposer {
                 if resumed.trySet() { cont.resume(returning: nil) }
             }
             StudioTextEffectRenderer.shared.renderCaptionFrame(text: text, styleJson: styleJson, activeWordIdx: activeWordIdx, durationMs: durationMs) { img in
+                if resumed.trySet() { cont.resume(returning: img) }
+            }
+        }
+    }
+
+    private static func awaitKineticBatch(requestJson: String) async -> KineticChoreographyRuntime.BatchPlanEnvelope? {
+        if let hit = StudioTextEffectRenderer.shared.cachedKineticBatch(requestJson: requestJson) {
+            return hit
+        }
+        return await withCheckedContinuation { cont in
+            let resumed = LockedFlag()
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                if resumed.trySet() { cont.resume(returning: nil) }
+            }
+            StudioTextEffectRenderer.shared.solveKineticBatch(requestJson: requestJson) { env in
+                if resumed.trySet() { cont.resume(returning: env) }
+            }
+        }
+    }
+
+    private static func awaitKineticBeat(beatJson: String, rasterKey: String, outputWidthPx: Int, outputHeightPx: Int) async -> UIImage? {
+        if let hit = StudioTextEffectRenderer.shared.cachedKineticBeat(rasterKey: rasterKey, outputWidthPx: outputWidthPx, outputHeightPx: outputHeightPx) {
+            return hit
+        }
+        return await withCheckedContinuation { cont in
+            let resumed = LockedFlag()
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if resumed.trySet() { cont.resume(returning: nil) }
+            }
+            StudioTextEffectRenderer.shared.renderKineticBeat(beatJson: beatJson, rasterKey: rasterKey, outputWidthPx: outputWidthPx, outputHeightPx: outputHeightPx) { img in
                 if resumed.trySet() { cont.resume(returning: img) }
             }
         }

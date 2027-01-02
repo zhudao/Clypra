@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { CAPTION_PRESET_CLASSIC_SUBTITLE } from "@clypra-studio/engine";
 import type { EvaluatedTextLayer } from "@/core/evaluation/types";
 import { useEffectsStore } from "@/features/text-effects/store/effectsStore";
 import {
@@ -119,6 +120,68 @@ describe("native text raster compatibility", () => {
     );
   });
 
+  it("moves caption pixels with the clip transform in the canvas presenter", async () => {
+    _clearBrowserTextRasterCache();
+    const baseLayer = makeTextLayer({
+      layerId: "caption-move",
+      x: 100,
+      y: 80,
+      width: 800,
+      height: 600,
+      baseWidth: 800,
+      baseHeight: 600,
+      textRole: "caption",
+      captionCue: {
+        id: "cue-caption-move",
+        text: "Move me",
+        words: [{ id: "word-caption-move", text: "Move", startMs: 0, endMs: 500 }],
+        startMs: 0,
+        endMs: 500,
+      },
+    });
+    _seedBrowserTextRasterCache(buildNativeTextRasterKey(baseLayer), {
+      assetId: "native-text:caption-move:raster",
+      rgba: new Uint8ClampedArray(80 * 30 * 4).fill(255),
+      width: 80,
+      height: 30,
+      x: 200,
+      y: 300,
+      bleedX: 100,
+      bleedY: 220,
+      positionMode: "absolute",
+      rotation: 0,
+      opacity: 1,
+      zIndex: 1,
+      blendMode: "normal",
+      isText: true,
+    });
+
+    const canvas = document.createElement("canvas");
+    canvas.width = 800;
+    canvas.height = 600;
+    const ctx = canvas.getContext("2d")!;
+    vi.spyOn(canvas, "getContext").mockReturnValue(ctx as any);
+    const translations: Array<{ x: number; y: number }> = [];
+    const draws: Array<{ x: number; y: number }> = [];
+    ctx.translate = vi.fn((x: number, y: number) => {
+      translations.push({ x, y });
+    });
+    ctx.drawImage = vi.fn((_source: CanvasImageSource, x: number, y: number) => {
+      draws.push({ x, y });
+    });
+
+    await paintTextLayersToCanvas(canvas, scene_for_layer(baseLayer));
+    const movedLayer = { ...baseLayer, x: 150, y: 130 };
+    await paintTextLayersToCanvas(canvas, scene_for_layer(movedLayer));
+
+    expect(translations[1].x + draws[1].x).toBeCloseTo(
+      translations[0].x + draws[0].x + 50,
+    );
+    expect(translations[1].y + draws[1].y).toBeCloseTo(
+      translations[0].y + draws[0].y + 50,
+    );
+  });
+
   it("invalidates the raster asset when animated time changes", () => {
     const animated = { animation: { type: "pulse" } } as never;
     expect(
@@ -148,6 +211,30 @@ describe("native text raster compatibility", () => {
     expect(
       buildNativeTextRasterKey(makeTextLayer({ color: "#ffffff" })),
     ).not.toBe(buildNativeTextRasterKey(makeTextLayer({ color: "#ff3366" })));
+  });
+
+  it("invalidates a caption raster when its resolved theme changes under the same id", () => {
+    const cue = {
+      id: "cue-theme-cache",
+      text: "Theme update",
+      startMs: 0,
+      endMs: 1000,
+      words: [{ id: "word-theme-cache", text: "Theme", startMs: 0, endMs: 500 }],
+    };
+    const base = makeTextLayer({
+      textRole: "caption",
+      captionCue: cue,
+      captionPreset: CAPTION_PRESET_CLASSIC_SUBTITLE,
+    });
+    const revisedPreset = {
+      ...CAPTION_PRESET_CLASSIC_SUBTITLE,
+      fontSize: CAPTION_PRESET_CLASSIC_SUBTITLE.fontSize + 8,
+      inactiveColor: "#ff6a00",
+    };
+
+    expect(
+      buildNativeTextRasterKey({ ...base, captionPreset: revisedPreset }),
+    ).not.toBe(buildNativeTextRasterKey(base));
   });
 
   it("keeps layout work cacheable when only a plain text color changes", () => {
@@ -348,7 +435,7 @@ describe("browser-path concurrent rasterization race elimination", () => {
     const p2 = paintTextLayersToCanvas(canvas2, scene, "interactive-preview");
 
     // The inFlight / browserTextRasterCache promise must exist and be a single shared Promise
-    const sharedPromise = _getBrowserTextRasterPromise(key);
+    const sharedPromise = _getBrowserTextRasterPromise(`${key}:web-rs2`);
     expect(sharedPromise).toBeDefined();
 
     // Fire a third overlapping call for the exact same key
@@ -357,7 +444,7 @@ describe("browser-path concurrent rasterization race elimination", () => {
     canvas3.height = 1080;
     const p3 = paintTextLayersToCanvas(canvas3, scene, "interactive-preview");
 
-    const sharedPromise2 = _getBrowserTextRasterPromise(key);
+    const sharedPromise2 = _getBrowserTextRasterPromise(`${key}:web-rs2`);
     expect(sharedPromise2).toBe(sharedPromise);
 
     // All calls must resolve successfully
@@ -650,7 +737,7 @@ describe("browser preview blend mode painting", () => {
     } as any;
 
     const rasterKey = buildNativeTextRasterKey(layer);
-    _seedBrowserTextRasterCache(rasterKey, prebuiltAsset);
+    _seedBrowserTextRasterCache(`${rasterKey}:web-rs2`, prebuiltAsset);
     let visualSnapshotChanges = 0;
     const unsubscribeVisualSnapshot = subscribeToBrowserTextVisualSnapshot(
       layer.layerId,
@@ -787,7 +874,7 @@ describe("browser preview blend mode painting", () => {
     } as any;
 
     const rasterKey = buildNativeTextRasterKey(layer);
-    _seedBrowserTextRasterCache(rasterKey, prebuiltAsset);
+    _seedBrowserTextRasterCache(`${rasterKey}:web-rs2`, prebuiltAsset);
 
     await paintTextLayersToCanvas(
       canvas,
@@ -845,7 +932,7 @@ describe("browser preview blend mode painting", () => {
     } as any;
 
     const rasterKey = buildNativeTextRasterKey(layer);
-    _seedBrowserTextRasterCache(rasterKey, prebuiltAsset);
+    _seedBrowserTextRasterCache(`${rasterKey}:web-rs2`, prebuiltAsset);
 
     await paintTextLayersToCanvas(
       canvas,

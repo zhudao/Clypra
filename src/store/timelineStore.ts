@@ -22,6 +22,8 @@
  */
 
 import { create } from "zustand";
+import { ensureCaptionLanes, migrateCaptionOwnership, rebuildCaptionProjections } from "@/core/captions/captionOwnership";
+import { dlog } from "@/lib/devLog";
 import type {
   Track,
   TrackType,
@@ -50,6 +52,7 @@ import {
   validateGap,
 } from "@/lib/timeline/gapEngine";
 import { resolveTextClipStyleUpdate } from "@/lib/text/textClip";
+import { reSolveKineticClip } from "@/features/text-templates/kineticV1";
 import { useUIStore } from "./uiStore";
 import { useProjectStore } from "./projectStore";
 import {
@@ -589,15 +592,40 @@ export const useTimelineStore = create<TimelineStore>(
         );
 
         // Atomic state update - all or nothing
-        const loadedCaptionTracks = (payload as any)?.captionTracks ?? [];
+        const loadedCaptionTracks: import("@/types/captions").CaptionTrack[] = payload?.captionTracks ?? [];
+        const project = useProjectStore.getState().project;
+        const ownership = migrateCaptionOwnership(normalizedClips, loadedCaptionTracks);
+        // A caption owner with no cues is an empty lane. The normal project
+        // load path already removes empty timeline lanes, so do not recreate
+        // an orphan caption lane after that cleanup.
+        const managedCaptionTracks = payload?.cleanEmptyTracks
+          ? ownership.tracks.filter((track) => track.cues.length > 0)
+          : ownership.tracks;
+        const lanes = ensureCaptionLanes(
+          managedCaptionTracks,
+          finalTracks,
+          ownership.clips,
+          newMainVideoTrackId,
+        );
+        const projectedClips = rebuildCaptionProjections(
+          ownership.clips,
+          lanes.tracks,
+          project?.canvasWidth,
+          project?.canvasHeight,
+        );
+        const reasonCounts: Record<string, number> = {};
+        for (const { reason } of ownership.reasons) reasonCounts[reason] = (reasonCounts[reason] ?? 0) + 1;
+        const solverVersions = [...new Set(lanes.tracks.flatMap((track) =>
+          (track.kineticGroups ?? []).map((group) => group.solverVersion ?? group.resolvedChoreography.solverVersion ?? "legacy")))];
+        dlog.info("text", "caption.ownership.load_invariant", { ...ownership.counts, reasonCounts, solverVersions });
         set({
-          tracks: finalTracks,
-          clips: normalizedClips,
+          tracks: lanes.lanes,
+          clips: projectedClips,
           gaps: finalGaps, // Load gaps from project
           transitions: finalTransitions,
           markers: finalMarkers,
-          captionTracks: loadedCaptionTracks,
-          activeCaptionTrackId: loadedCaptionTracks[0]?.id ?? null,
+          captionTracks: lanes.tracks,
+          activeCaptionTrackId: lanes.tracks[0]?.id ?? null,
           scrollLeft: 0,
           zoomLevel: TIMELINE_ZOOM_DEFAULT,
           pixelsPerSecond: TIMELINE_ZOOM_DEFAULT * TIMELINE_PPS_PER_ZOOM,
@@ -771,6 +799,9 @@ export const useTimelineStore = create<TimelineStore>(
       // TL- fix: Also cascade-remove gaps for the deleted track
       set((state) => {
         const nextTracks = state.tracks.filter((t) => t.id !== trackId);
+        const nextCaptionTracks = state.captionTracks.filter(
+          (track) => track.timelineTrackId !== trackId,
+        );
         const nextMainVideoTrackId =
           state.mainVideoTrackId === trackId
             ? resolvePrimaryVideoTrackId(nextTracks)
@@ -778,6 +809,11 @@ export const useTimelineStore = create<TimelineStore>(
 
         const next: Partial<TimelineStore> = {
           tracks: nextTracks,
+          captionTracks: nextCaptionTracks,
+          activeCaptionTrackId:
+            state.captionTracks.find((track) => track.id === state.activeCaptionTrackId)?.timelineTrackId === trackId
+              ? (nextCaptionTracks[0]?.id ?? null)
+              : state.activeCaptionTrackId,
           mainVideoTrackId: nextMainVideoTrackId,
           clips: state.clips.filter((c) => c.trackId !== trackId),
           transitions: state.transitions.filter(
@@ -1240,7 +1276,7 @@ export const useTimelineStore = create<TimelineStore>(
                 const project = useProjectStore.getState().project;
                 const canvasWidth = project?.canvasWidth ?? 1920;
                 const canvasHeight = project?.canvasHeight ?? 1080;
-                return {
+                const updated = {
                   ...c,
                   ...resolveTextClipStyleUpdate(
                     c as TextClip,
@@ -1249,6 +1285,45 @@ export const useTimelineStore = create<TimelineStore>(
                     canvasHeight,
                   ),
                 };
+                if ((c as TextClip & { resolvedChoreography?: unknown }).resolvedChoreography) {
+                  const kinetic = updated as TextClip & {
+                    resolvedChoreography?: unknown;
+                    templateControlValues?: Record<string, unknown>;
+                  };
+                  const controls = kinetic.templateControlValues ?? {};
+                  const textUpdate = (updates as Partial<TextClip>).text;
+                  return reSolveKineticClip(kinetic, {
+                    text: typeof textUpdate === "string" ? textUpdate : kinetic.text,
+                    duration: typeof updates.duration === "number" ? updates.duration : kinetic.duration,
+                    speed: typeof controls.speed === "number" ? controls.speed : undefined,
+                    accentColor: typeof controls.accentColor === "string" ? controls.accentColor : undefined,
+                    fontFamily:
+                      typeof controls.fontFamily === "string"
+                        ? controls.fontFamily
+                        : typeof kinetic.fontFamily === "string"
+                          ? kinetic.fontFamily
+                          : undefined,
+                    emphasisIntensity:
+                      typeof controls.emphasisIntensity === "number"
+                        ? controls.emphasisIntensity
+                        : undefined,
+                    placementMode:
+                      typeof controls.placementMode === "string"
+                        ? (controls.placementMode as
+                            | "dynamic"
+                            | "center"
+                            | "lower-thirds"
+                            | "auto-avoid-subject")
+                        : undefined,
+                    behindSubjectEnabled:
+                      typeof controls.behindSubjectEnabled === "boolean"
+                        ? controls.behindSubjectEnabled
+                        : undefined,
+                    canvasWidth,
+                    canvasHeight,
+                  }) as typeof c;
+                }
+                return updated as typeof c;
               } catch (e) {
                 return { ...c, ...updates };
               }
